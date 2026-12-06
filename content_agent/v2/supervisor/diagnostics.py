@@ -598,6 +598,19 @@ def detect_incidents(status: dict[str, Any]) -> list[dict[str, str]]:
                 return False
 
         recent_failures = [item for item in events[-16:] if fresh_failure(item)]
+        access_failures = [item for item in recent_failures if item.get("kind") in {"auth", "access_denied"}]
+        # A 401/403 is not evidence of a model-level failure. Keep the access
+        # incident separate and close it after a later successful request.
+        latest_success = next((item for item in reversed(events) if isinstance(item, dict) and item.get("outcome") == "ok"), None)
+        if latest_success:
+            access_failures = [item for item in access_failures if str(item.get("timestamp", "")) > str(latest_success.get("timestamp", ""))]
+        if access_failures:
+            out.append({
+                "severity": "WARNING",
+                "code": "OPENROUTER_ACCESS_DENIED",
+                "detail": "OpenRouter відхилив доступ; перевірте ключ/дозволи. Обсяг обмеження не встановлено; автоматичного обходу немає.",
+            })
+        recent_failures = [item for item in recent_failures if item.get("kind") not in {"auth", "access_denied"}]
         if len(recent_failures) >= 3:
             chain = " | ".join(
                 f"{item.get('model','?')}:{item.get('kind') or item.get('outcome','failed')}"

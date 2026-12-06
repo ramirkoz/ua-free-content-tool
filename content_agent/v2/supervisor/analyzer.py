@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from ..ai.contracts import AITask
 from ..ai.openrouter_backend import OpenRouterBackend
@@ -42,8 +42,32 @@ def local_markdown_report(status: dict, incidents: list[dict[str, str]], *, even
     return "\n".join(lines)
 
 
+def _recent_access_denial(status: dict, *, now: datetime | None = None) -> bool:
+    """Pause background AI for 15 min after denial; later success clears it."""
+    ai = status.get("ai") or {}
+    events = (ai.get("openrouter_recent_events") or []) if isinstance(ai, dict) else []
+    now = now or datetime.now(timezone.utc)
+    for row in reversed(events):
+        if not isinstance(row, dict):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(row.get("timestamp", "")).replace("Z", "+00:00"))
+            age = now - stamp
+        except (ValueError, TypeError):
+            continue
+        if age < timedelta(0) or age > timedelta(minutes=15):
+            continue
+        if row.get("outcome") == "ok":
+            return False
+        if row.get("outcome") == "failed" and row.get("kind") in {"auth", "access_denied"}:
+            return True
+    return False
+
+
 def analyze_with_openrouter(status: dict, incidents: list[dict[str, str]], *, event: str) -> str:
     base = local_markdown_report(status, incidents, event=event)
+    if _recent_access_denial(status):
+        return base + "\n\n> OpenRouter analyzer: локальний звіт; після відмови доступу діє пауза 15 хвилин. Перевірте доступ у вкладці AI."
     settings = load_backend_settings()
     backend = OpenRouterBackend(settings)
     if not backend.configured():

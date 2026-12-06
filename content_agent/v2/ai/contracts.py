@@ -27,6 +27,8 @@ class AIErrorKind(StrEnum):
     """Stable failure classes shared by every active AI backend."""
 
     AUTH = "auth"
+    ACCESS_DENIED = "access_denied"
+    BUDGET = "budget"
     QUOTA = "quota"
     CONFIGURATION = "configuration"
     MODEL = "model"
