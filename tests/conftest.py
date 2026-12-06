@@ -40,3 +40,16 @@ def isolated_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     reset_path_cache_for_tests()
     yield data
     reset_path_cache_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_threads_keyword_denials(monkeypatch: pytest.MonkeyPatch):
+    """Each test models an independent runtime; do not leak synthetic token denials.
+
+    A denial remains cached throughout an individual test, including all retries.
+    Reset only test-process state between tests, never production cooldowns.
+    """
+    from content_agent import trends
+
+    monkeypatch.setattr(trends, "_keyword_denials", {})
+    yield
