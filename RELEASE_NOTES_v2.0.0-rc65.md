@@ -1,0 +1,3 @@
+# UA FREE Content Tool 2.0.0-rc65
+
+Cumulative RC63/RC64; restore Threads destination after verified reconnection. The active RC14 override bypassed the legacy enable mixin. Commit enabled state only on successful profile verification; repair retained current verified tokens with stale disabled flags; refresh stale publishing and donation controls. Explicit disconnect clears the token and is not reversed; dirty settings, stale results and failed profile checks are not applied. Keyword-search permission remains optional and separate. Preserve other selections, credentials, schedules and queue; no automatic publication, no bypass of Meta permissions. Native release and live publishing acceptance remain separate.

@@ -3890,11 +3890,20 @@ class MainWindow:
                 self.meta_pages = list(report.meta_pages)
                 self._refresh_meta_pages_view()
                 changed = True
-        if (
+        threads_verified = (
             report.threads_profile is not None
+            and bool(self.config.threads_token.strip())
             and snapshot.threads_token == self.config.threads_token
-        ):
+            and any(item.key == "threads" and item.status == STATUS_OK for item in report.items)
+        )
+        if threads_verified:
             profile = report.threads_profile
+            # Explicit disconnect clears the token. A retained, freshly verified token
+            # with a disabled flag is the legacy reconnect inconsistency (RC14 bypassed
+            # the enable mixin). Never repair a stale result or an empty token.
+            if not self.config.threads_enabled:
+                self.config.threads_enabled = True
+                changed = True
             if self.config.threads_user_id != profile.id or self.config.threads_profile_name != profile.name:
                 self.config.threads_user_id = profile.id
                 self.config.threads_profile_name = profile.name
@@ -3923,6 +3932,18 @@ class MainWindow:
             save_config(self.config)
             self.publisher_factory.config = self.config
             self._update_target_availability()
+        elif threads_verified and self.config.platform_ready("threads"):
+            # Even when metadata already matches, a stale disabled widget must
+            # be reconciled with the confirmed config. Rebuilding preserves the
+            # existing selected destinations and never starts a publication.
+            checks = getattr(self, "target_checks", {})
+            donation_checks = getattr(self, "donation_checks", {})
+            target = checks.get("threads")
+            donation = donation_checks.get("threads")
+            if (target is not None and target.instate(["disabled"])) or (
+                donation is not None and donation.instate(["disabled"])
+            ):
+                self._update_target_availability()
 
     def _connection_diagnostics_completed(
         self,
@@ -4320,6 +4341,8 @@ class MainWindow:
             self.config.threads_app_secret = app_secret
             self.config.meta_app_id = self.config.facebook_app_id or self.config.threads_app_id
             self.config.meta_app_secret = self.config.facebook_app_secret or self.config.threads_app_secret
+            # A verified reconnect must restore the publishing destination, not just the token.
+            self.config.threads_enabled = True
             self.config.threads_token = str(final_token)
             self.config.threads_token_expires_at = str(expires_at)
             self.config.threads_token_refreshed_at = datetime.now(KYIV).isoformat(timespec="seconds")

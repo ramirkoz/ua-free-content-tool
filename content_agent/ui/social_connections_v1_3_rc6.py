@@ -96,7 +96,6 @@ class SocialConnectionsRC6Mixin:
         return super().connect_meta()  # type: ignore[misc]
 
     def connect_threads(self) -> None:
-        self.config.threads_enabled = True  # type: ignore[attr-defined]
         return super().connect_threads()  # type: ignore[misc]
 
     def connect_linkedin(self) -> None:
