@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -438,10 +439,28 @@ def _save_disk_catalog(models: tuple[ModelInfo, ...]) -> None:
     temp.replace(path)
 
 
+def _openrouter_fetch(url: str, **kwargs):
+    # Selected only by the dedicated launcher; no automatic routing on denial.
+    if os.environ.get("UA_FREE_OPENROUTER_WARP") == "1":
+        kwargs["openrouter_local_proxy"] = True
+    return fetch_url(url, **kwargs)
+
+
+def _security_policy_suffix(response) -> str:
+    # Recognize the exact observed server message without logging arbitrary JSON.
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("error") == "Access denied by security policy.":
+            return " [Access denied by security policy.]"
+    except Exception:
+        pass
+    return ""
+
+
 def _metadata_request(path: str, api_key: str, *, stage: str, timeout: float) -> dict:
     """Official authenticated metadata endpoints; never log response bodies or keys."""
     try:
-        response = fetch_url(
+        response = _openrouter_fetch(
             "https://openrouter.ai/api/v1/" + path,
             headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json",
                      "X-Title": "UA FREE Content Tool V2"},
@@ -457,7 +476,7 @@ def _metadata_request(path: str, api_key: str, *, stage: str, timeout: float) ->
             response_class = "json" if media == "application/json" else "html" if media == "text/html" else "other"
             suffix = (" Авторизацію відхилено." if status == 401 else
                       " Доступ відхилено; точний обсяг обмеження невідомий." if status == 403 else "")
-            raise OpenRouterError(f"OpenRouter {stage}: HTTP {status}.{suffix} [response={response_class}]", kind=kind)
+            raise OpenRouterError(f"OpenRouter {stage}: HTTP {status}.{suffix} [response={response_class}]{_security_policy_suffix(response)}", kind=kind)
         if response.status != 200 or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             raise OpenRouterError(f"OpenRouter {stage}: некоректна відповідь API.", kind="bad_response")
         try:
@@ -470,7 +489,7 @@ def _metadata_request(path: str, api_key: str, *, stage: str, timeout: float) ->
     except OpenRouterError:
         raise
     except (NetworkError, OSError):
-        raise OpenRouterError(f"OpenRouter {stage}: мережева помилка або тайм-аут.", kind="network") from None
+        raise OpenRouterError(f"OpenRouter {stage}: локальний проксі WARP недоступний (127.0.0.1:40000) або тайм-аут." if os.environ.get("UA_FREE_OPENROUTER_WARP") == "1" else f"OpenRouter {stage}: мережева помилка або тайм-аут.", kind="network") from None
 
 
 def _metadata_event(stage: str, outcome: str, *, kind: str = "", detail: str = "") -> None:
@@ -845,7 +864,7 @@ class OpenRouterBackend:
         reasoning = _reasoning_config(model, task)
         if reasoning is not None:
             body["reasoning"] = reasoning
-        response = fetch_url(
+        response = _openrouter_fetch(
             "https://openrouter.ai/api/v1/chat/completions",
             method="POST",
             headers={
@@ -871,7 +890,7 @@ class OpenRouterBackend:
                 if status == 401 else
                 "OpenRouter HTTP 403: доступ відхилено політикою або дозволами; точний обсяг обмеження невідомий."
             )
-            raise OpenRouterError(message, kind="auth" if status == 401 else "access_denied", model=model.id)
+            raise OpenRouterError(message + _security_policy_suffix(response), kind="auth" if status == 401 else "access_denied", model=model.id)
         content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if response.status < 400 and content_type != "application/json":
             raise OpenRouterError("OpenRouter: відповідь не JSON.", kind="bad_response", model=model.id)

@@ -230,6 +230,7 @@ def fetch_url(
     max_redirects: int = 4,
     allow_http_errors: bool = False,
     resolver: Callable[[str, int], list[str]] = resolve_public,
+    openrouter_local_proxy: bool = False,
 ) -> HttpResponse:
     current = url
     request_headers = {"User-Agent": "UAFreeContentTool-Stabilization/2026.07.24", "Accept": "*/*"}
@@ -249,7 +250,16 @@ def fetch_url(
         if port not in {80, 443}:
             raise NetworkError("Only ports 80 and 443 are allowed.")
         host = parts.hostname.lower().rstrip(".")
-        addresses = _resolve_with_timeout(resolver, host, port, timeout)
+        if openrouter_local_proxy:
+            # Explicit opt-in: only the official OpenRouter API, never collectors,
+            # Drive or arbitrary destinations. TLS remains end-to-end verified.
+            if (parts.scheme != "https" or parts.netloc != "openrouter.ai" or port != 443
+                    or parts.path not in {"/api/v1/key", "/api/v1/models", "/api/v1/chat/completions"}
+                    or parts.query or max_redirects != 0):
+                raise NetworkError("Local proxy is restricted to official OpenRouter API endpoints.")
+            addresses = ["127.0.0.1"]
+        else:
+            addresses = _resolve_with_timeout(resolver, host, port, timeout)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
@@ -267,7 +277,10 @@ def fetch_url(
         connection: http.client.HTTPConnection | None = None
         connect_errors: list[BaseException] = []
         for pinned_ip in addresses:
-            if parts.scheme == "https":
+            if openrouter_local_proxy:
+                candidate = http.client.HTTPSConnection("127.0.0.1", 40000, timeout=timeout, context=_TLS_CONTEXT)
+                candidate.set_tunnel("openrouter.ai", 443)
+            elif parts.scheme == "https":
                 candidate: http.client.HTTPConnection = _PinnedHTTPSConnection(host, pinned_ip, port, timeout)
             else:
                 candidate = _PinnedHTTPConnection(host, pinned_ip, port, timeout)
@@ -283,6 +296,8 @@ def fetch_url(
             _network_stat("active_connections")
             break
         if connection is None:
+            if openrouter_local_proxy:
+                raise NetworkError("OpenRouter local proxy unavailable at 127.0.0.1:40000; no direct fallback.") from None
             raise NetworkError(
                 f"Network connection failed for {host}: no reachable address among {len(addresses)} DNS result(s)."
             ) from (connect_errors[-1] if connect_errors else None)

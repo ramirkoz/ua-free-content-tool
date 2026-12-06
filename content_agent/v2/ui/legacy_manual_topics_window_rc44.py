@@ -110,7 +110,8 @@ class MainWindow(Rc43MainWindow):
         if getattr(self, "_closing", False):
             return
         processed = 0
-        while processed < 200:
+        deadline = time.monotonic() + 0.015
+        while processed < 200 and time.monotonic() < deadline:
             try:
                 callback = self._ui_event_queue.get_nowait()
             except queue.Empty:
@@ -120,6 +121,7 @@ class MainWindow(Rc43MainWindow):
             except Exception:
                 logger.exception("Queued UI callback failed")
             processed += 1
+            self._ui_last_pulse = time.monotonic()
         if not getattr(self, "_closing", False):
             try:
                 self._ui_dispatch_after_id = self.root.after(50, self._drain_ui_events)

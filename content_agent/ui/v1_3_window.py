@@ -525,12 +525,8 @@ class MainWindow(SourceHealthV13Mixin, StableV122Window):
             self.msg.showinfo("Редактор", "Спочатку прийміть блок у роботу.", parent=self.root)
             return
 
-        if self._rewrite_inflight.is_set():
-            self.msg.showinfo(
-                "AI-рерайт ще завершується",
-                "Попередній AI-рерайт ще зупиняє фоновий виклик. Зачекайте кілька секунд; паралельний другий рерайт не запускається.",
-                parent=self.root,
-            )
+        if self._rewrite_inflight.is_set() or self.operation_running:
+            self.set_status("AI-рерайт або інша операція ще триває. Другий рерайт не запущено.")
             return
 
         self.db.set_group_options(
@@ -588,10 +584,6 @@ class MainWindow(SourceHealthV13Mixin, StableV122Window):
         def success(result: object) -> None:
             rewrite_result, example_count = result  # type: ignore[misc]
             assert isinstance(rewrite_result, RewriteResult)
-            self.same_text_var.set(True)
-            self.headline_var.set(rewrite_result.headline)
-            self._set_text(self.fact_card_text, rewrite_result.fact_card)
-            self._set_text(self.text_widgets["rewrite"], rewrite_result.rewrite)
             self.db.set_group_ai_draft(group.id, rewrite_result.rewrite)
             self.db.save_group_rewrite(
                 group.id,
@@ -615,7 +607,12 @@ class MainWindow(SourceHealthV13Mixin, StableV122Window):
                         "attempt_id": attempt_id,
                     },
                 )
-            self.update_text_metrics()
+            if self.current_group_id == group.id:
+                self.same_text_var.set(True)
+                self.headline_var.set(rewrite_result.headline)
+                self._set_text(self.fact_card_text, rewrite_result.fact_card)
+                self._set_text(self.text_widgets["rewrite"], rewrite_result.rewrite)
+                self.update_text_metrics()
             self.refresh_ai_component_status()
             logger.info(
                 "RC8 rewrite attempt=%s group=%s success engine=%s diagnostic=%s",
@@ -644,8 +641,8 @@ class MainWindow(SourceHealthV13Mixin, StableV122Window):
                 "фонові AI-виклики отримали команду завершення."
             ),
             on_timeout=timed_out,
-            modal_errors=True,
-            modal_timeout=True,
+            modal_errors=False,
+            modal_timeout=False,
             timeout_is_error=True,
         )
 

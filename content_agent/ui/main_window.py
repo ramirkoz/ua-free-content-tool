@@ -731,7 +731,8 @@ class MainWindow:
         if modal:
             self._show_error(error)
             return
-        self.set_status("Помилка")
+        logger.error("UI operation failed (non-modal): %s", error)
+        self.set_status(f"Помилка: {error}")
         self._finish_operation(str(error), error=True)
 
     def _async_success_for_operation(
@@ -740,10 +741,11 @@ class MainWindow:
         result: object,
         success: Callable[[object], None] | None,
         done_label: str,
+        *, modal_errors: bool = True,
     ) -> None:
         if not self._operation_is_active(operation_id):
             return
-        self._async_success(result, success, done_label)
+        self._async_success(result, success, done_label, modal_errors=modal_errors)
 
     def _operation_timeout(
         self,
@@ -807,7 +809,7 @@ class MainWindow:
             if getattr(self, "_closing", False):
                 return
             self._post_ui(
-                lambda value=result: self._async_success_for_operation(operation_id, value, success, done_label)
+                lambda value=result: self._async_success_for_operation(operation_id, value, success, done_label, modal_errors=modal_errors)
             )
 
         threading.Thread(target=runner, daemon=True).start()
@@ -817,6 +819,7 @@ class MainWindow:
         result: object,
         success: Callable[[object], None] | None,
         done_label: str = "Операцію завершено",
+        *, modal_errors: bool = True,
     ) -> None:
         self.set_status("Готово")
         self._finish_operation(done_label)
@@ -824,7 +827,12 @@ class MainWindow:
             try:
                 success(result)
             except Exception as exc:
-                self._show_error(exc)
+                if modal_errors:
+                    self._show_error(exc)
+                else:
+                    logger.exception("UI completion failed (non-modal)")
+                    self.set_status(f"Помилка: {exc}")
+                    self._finish_operation(str(exc), error=True)
 
     def _show_error(self, error: Exception) -> None:
         logger.error("UI operation failed: %s", error)

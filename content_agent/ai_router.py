@@ -25,6 +25,7 @@ from .network import NetworkError, fetch_url
 from .paths import data_dir
 
 logger = logging.getLogger("content_agent.ai_router")
+_ROUTER_PROCESS_STARTED_AT = time.time()
 
 
 class AIRouterError(RuntimeError):
@@ -237,6 +238,16 @@ def load_router_state() -> AIRouterState:
         if isinstance(value, dict)
         and (str(key) in active_model_keys or str(key).startswith("model:local:"))
     }
+    # A persisted running marker predating this process cannot be an active call.
+    for key, row in list(cleaned_health.items()):
+        if row.get("outcome") == "running":
+            try:
+                previous = float(row.get("last_attempt_at", 0) or 0) < _ROUTER_PROCESS_STARTED_AT
+            except (TypeError, ValueError):
+                previous = True
+            if previous:
+                cleaned_health[key] = {**row, "outcome": "interrupted",
+                                       "detail": "Попередній процес завершився до отримання результату."}
     return AIRouterState(
         cooldowns=cleaned_cooldowns,
         last_provider=last_provider,
@@ -1052,15 +1063,23 @@ def last_ai_result_label() -> str:
     return state.last_label or "ще немає успішного виклику"
 
 
+def _configured_for_status(slot: AIModelSlot, cfg: AIProviderSecrets) -> bool:
+    # Passive UI and supervisor status must not spawn Codex or wait for login.
+    if slot.provider == "codex":
+        cached = peek_codex_status_cache() if cfg.codex_enabled else None
+        return bool(cached and cached.installed and cached.authenticated)
+    return _configured(slot, cfg)
+
+
 def router_overview_cached() -> list[dict[str, object]]:
-    _normalize_state()
-    cfg = load_provider_secrets()
-    state = load_router_state()
-    now = time.time()
+    return _router_overview_snapshot(load_provider_secrets(), load_router_state(), time.time())
+
+
+def _router_overview_snapshot(cfg: AIProviderSecrets, state: AIRouterState, now: float) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for original in MODEL_SLOTS:
         slot = _runtime_slot(original, cfg)
-        configured = _configured(slot, cfg)
+        configured = _configured_for_status(slot, cfg)
         active = _active_cooldown_for_slot(state, slot, now)
         cooldown = max(0, int(float(active[1].get("until", 0.0) or 0.0) - now)) if active else 0
         rows.append({
@@ -1102,11 +1121,12 @@ def codex_router_status(*, live_probe: bool = False) -> dict[str, object]:
 
 
 def provider_health_rows() -> list[dict[str, object]]:
-    _normalize_state()
-    overview = router_overview_cached()
+    # One consistent read-only snapshot: no cooldown normalization/write-back.
+    # The execution path remains the owner of state normalization.
     state = load_router_state()
     cfg = load_provider_secrets()
     now = time.time()
+    overview = _router_overview_snapshot(cfg, state, now)
     provider_order = ["codex", "gemini", "nvidia", "groq", "cloudflare", "local"]
     labels = {
         "codex": "Codex / ChatGPT",
@@ -1150,7 +1170,7 @@ def provider_health_rows() -> list[dict[str, object]]:
         if provider not in grouped:
             continue
         slot = _runtime_slot(original, cfg)
-        score = _route_score(state, slot, now) if _configured(slot, cfg) else 9999.0
+        score = _route_score(state, slot, now) if _configured_for_status(slot, cfg) else 9999.0
         grouped[provider]["health_score"] = min(float(grouped[provider]["health_score"]), score)
         for key in (_provider_key(provider), _slot_key(slot)):
             row = state.cooldowns.get(key)
