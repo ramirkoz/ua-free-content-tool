@@ -10,6 +10,9 @@ def setup(monkeypatch, isolated_data):
     monkeypatch.setattr(ob, '_CATALOG', ())
     monkeypatch.setattr(ob, '_CATALOG_AT', 0.)
     monkeypatch.setattr(ob, '_CATALOG_KEY', '')
+    monkeypatch.setattr(ob, '_DIRECT_KEY', '')
+    monkeypatch.setattr(ob, '_DIRECT_UNTIL', 0.)
+    monkeypatch.setattr(ob, '_DIRECT_ERROR', None)
     monkeypatch.setattr(ob, 'load_openrouter_api_key', lambda: 'fake-test-key')
     return isolated_data
 
@@ -51,14 +54,25 @@ def test_manual_probe_distinguishes_valid_key_and_catalog_denial(monkeypatch,set
     calls=[]
     def fetch(url,**kw):
         calls.append(url)
+        assert kw['headers']['Authorization']=='Bearer fake-test-key'
+        if url.endswith('/chat/completions'):
+            body=json.loads(kw['body'])
+            assert body['messages'][0]['content']=='Reply with exactly OK.'
+            assert body['provider']['data_collection']=='deny'
+            assert body['provider']['allow_fallbacks'] is False
         return reply(url,{'data':{'label':'private-test-marker'}}) if url.endswith('/key') else reply(url,status=403,html=True)
     monkeypatch.setattr(ob,'fetch_url',fetch)
     backend=ob.OpenRouterBackend(AIBackendSettings(active_backend='openrouter'))
     with pytest.raises(ob.OpenRouterError) as exc: backend.probe()
-    assert 'Ключ OpenRouter підтверджено' in str(exc.value)
+    assert 'HTTP 403' in str(exc.value)
     assert exc.value.kind=='access_denied'
-    assert [u.rsplit('/',1)[-1] for u in calls]==['key','models']
-    assert [x['task'] for x in ob.recent_events()]==['key_check','catalog']
+    assert [u.rsplit('/',1)[-1] for u in calls]==['key','models','key','completions']
+    assert [(x['task'],x['outcome']) for x in ob.recent_events()]==[('key_check','ok'),('catalog','failed'),('key_check','ok'),('generation_probe','failed')]
+    from content_agent.v2.ai.contracts import AITask
+    with pytest.raises(ob.OpenRouterError) as stopped:
+        backend.run('Private article must not be sent',task=AITask.REWRITE)
+    assert stopped.value.kind=='access_denied'
+    assert len(calls)==4
     assert 'private-test-marker' not in str(ob.recent_events())
 
 def test_key_rejection_stops_before_catalog(monkeypatch,setup):
