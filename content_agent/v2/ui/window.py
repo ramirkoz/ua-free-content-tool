@@ -579,7 +579,8 @@ class MainWindow(LegacyMainWindow):
         def success(result: object) -> None:
             self.v2_openrouter_status_var.set(str(result))
             self.refresh_v2_ai_status()
-        self.run_async(action, success, label="Перевіряю OpenRouter", done_label="OpenRouter перевірено")
+        self.run_async(action, success, label="Перевіряю OpenRouter", done_label="OpenRouter перевірено",
+                       timeout_seconds=90, modal_errors=False, modal_timeout=False)
 
     def test_v2_agent(self) -> None:
         self.run_async(
@@ -600,12 +601,11 @@ class MainWindow(LegacyMainWindow):
         except Exception as exc:
             self.v2_router_status_var.set(f"AI Router: помилка стану · {exc}")
         try:
-            agent = inspect_codex_cached()
             cached = peek_codex_status_cache()
             if cached is None:
                 self.v2_agent_status_var.set("Agent / Codex: стан ще не перевірено; натисніть «ПЕРЕВІРИТИ CODEX».")
             else:
-                self.v2_agent_status_var.set(f"Agent / Codex: {agent.detail}")
+                self.v2_agent_status_var.set(f"Agent / Codex: {cached.detail}")
         except Exception as exc:
             self.v2_agent_status_var.set(f"Agent / Codex: {exc}")
         summary = usage_summary(settings.openrouter_monthly_budget_usd)

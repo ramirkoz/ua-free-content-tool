@@ -274,8 +274,9 @@ def _structured_backend_status() -> dict[str, object]:
     try:
         from ...ai_router import provider_health_rows
 
-        with _ROUTER_EXECUTION_LOCK:
-            rows = provider_health_rows()
+        # Status must never wait for an in-flight network/QA execution.
+        # provider_health_rows reads atomic state snapshots and never mutates them.
+        rows = provider_health_rows()
         configured = [row for row in rows if bool(row.get("configured"))]
         available = [row for row in configured if int(row.get("available_slots") or 0) > 0]
         status["router"] = {
