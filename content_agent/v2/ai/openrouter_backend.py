@@ -65,6 +65,16 @@ _CATALOG: tuple[ModelInfo, ...] = ()
 _CATALOG_AT = 0.0
 _CATALOG_KEY = ""
 _CATALOG_TTL = 6 * 60 * 60
+_DIRECT_LOCK = threading.RLock()
+_DIRECT_KEY = ""
+_DIRECT_UNTIL = 0.0
+_DIRECT_ERROR: OpenRouterError | None = None
+_DIRECT_TTL = 300.0
+# Documented OpenRouter text model, not a fabricated live catalog. Price
+# ceilings are enforced server-side; these values are upper-bound estimates.
+_DIRECT_MODEL = ModelInfo("openai/gpt-oss-120b", "GPT-OSS 120B", 0.15e-6,
+    0.60e-6, 131072, 3, False, ("reasoning",), True, True, ("low", "medium", "high"))
+
 _EVENT_LOCK = threading.Lock()
 _DEAD_MODEL_LOCK = threading.Lock()
 _DEAD_MODEL_TTL_SECONDS = 12 * 60 * 60
@@ -442,9 +452,12 @@ def _metadata_request(path: str, api_key: str, *, stage: str, timeout: float) ->
             status = response.status
             kind = ("auth" if status == 401 else "access_denied" if status == 403
                     else "quota" if status == 429 else "network" if status >= 500 else "bad_response")
+            # Never retain or emit raw error bodies. Record only response class.
+            media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            response_class = "json" if media == "application/json" else "html" if media == "text/html" else "other"
             suffix = (" Авторизацію відхилено." if status == 401 else
                       " Доступ відхилено; точний обсяг обмеження невідомий." if status == 403 else "")
-            raise OpenRouterError(f"OpenRouter {stage}: HTTP {status}.{suffix}", kind=kind)
+            raise OpenRouterError(f"OpenRouter {stage}: HTTP {status}.{suffix} [response={response_class}]", kind=kind)
         if response.status != 200 or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             raise OpenRouterError(f"OpenRouter {stage}: некоректна відповідь API.", kind="bad_response")
         try:
@@ -717,6 +730,72 @@ class OpenRouterBackend:
                 kind="budget",
             )
 
+    def _direct_catalog(self, *, force: bool = False) -> tuple[ModelInfo, ...]:
+        """Only after a catalog failure: verify key and normal inference separately.
+
+        An endpoint-specific metadata failure is not a grant of access. A single
+        synthetic request to the ordinary completion endpoint establishes whether
+        it is independently available. Never change key, provider or policy, or
+        send article content until this check succeeds. Any denial stops here.
+        """
+        global _DIRECT_KEY, _DIRECT_UNTIL, _DIRECT_ERROR
+        key = load_openrouter_api_key()
+        if not key:
+            raise OpenRouterError("OpenRouter API key не налаштовано.", kind="configuration")
+        scope = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        with _DIRECT_LOCK:
+            now = time.monotonic()
+            if not force and scope == _DIRECT_KEY and now < _DIRECT_UNTIL:
+                if _DIRECT_ERROR is not None:
+                    raise _DIRECT_ERROR
+                return (_DIRECT_MODEL,)
+            _DIRECT_KEY, _DIRECT_UNTIL, _DIRECT_ERROR = scope, now + _DIRECT_TTL, None
+            started = time.monotonic()
+            try:
+                verify_api_key()
+                self._ensure_budget()
+                if hashlib.sha256(load_openrouter_api_key().encode("utf-8")).hexdigest() != scope:
+                    raise OpenRouterError("OpenRouter: ключ змінився під час перевірки.", kind="configuration")
+                text, used_id, payload, model = self._call(
+                    "Reply with exactly OK.", _DIRECT_MODEL, max_output_tokens=256,
+                    timeout_seconds=15, task=AITask.CLASSIFY,
+                )
+                pt, ct, cost = _usage(payload, model)
+                ok = text.strip().upper() == "OK"
+                record_usage(UsageEvent(timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    backend="openrouter", task="generation_probe", provider="openrouter", model=used_id,
+                    prompt_tokens=pt, completion_tokens=ct, cost_usd=cost,
+                    elapsed_seconds=time.monotonic()-started, success=ok,
+                    detail="" if ok else "Synthetic generation response did not match OK"))
+                if not ok:
+                    raise OpenRouterError("OpenRouter: контрольна генерація не пройшла перевірку.", kind="validation")
+            except (OpenRouterError, NetworkError, OSError) as exc:
+                err = exc if isinstance(exc, OpenRouterError) else OpenRouterError("OpenRouter: контрольна генерація недоступна.", kind="network")
+                _DIRECT_ERROR = err
+                _DIRECT_UNTIL = time.monotonic() + _DIRECT_TTL
+                _metadata_event("generation_probe", "failed", kind=err.kind, detail=str(err))
+                raise err from None
+            _DIRECT_UNTIL = time.monotonic() + _DIRECT_TTL
+            _metadata_event("generation_probe", "ok", detail="Незалежна генерація підтверджена; каталог недоступний.")
+            return (_DIRECT_MODEL,)
+
+    def _generation_catalog(self) -> tuple[ModelInfo, ...]:
+        key = load_openrouter_api_key()
+        scope = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        with _DIRECT_LOCK:
+            if scope == _DIRECT_KEY and time.monotonic() < _DIRECT_UNTIL:
+                if _DIRECT_ERROR is not None:
+                    raise _DIRECT_ERROR
+                return (_DIRECT_MODEL,)
+        try:
+            return model_catalog()
+        except OpenRouterError as exc:
+            if exc.kind != "access_denied":
+                raise
+            # Diagnose the ordinary inference endpoint, not an alternate host,
+            # key, provider or catalog route. The key endpoint must succeed first.
+            return self._direct_catalog()
+
     def _call(
         self,
         prompt: str,
@@ -741,6 +820,25 @@ class OpenRouterBackend:
                 "data_collection": "deny",
             },
         }
+        if model is _DIRECT_MODEL:
+            # Refuse a changed key or expired/denied authorization before sending
+            # any real content. Recheck the local budget after the paid probe.
+            scope = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+            with _DIRECT_LOCK:
+                if scope != _DIRECT_KEY or _DIRECT_ERROR is not None or time.monotonic() >= _DIRECT_UNTIL:
+                    raise OpenRouterError("OpenRouter: контрольний доступ більше не чинний.", kind="configuration")
+            self._ensure_budget()
+            budget = float(self.settings.openrouter_monthly_budget_usd or 0.0)
+            if budget > 0:
+                # UTF-8 bytes conservatively bound text tokens; add message overhead.
+                estimate = (len(prompt.encode("utf-8")) + 256) * model.prompt_price + limit_value * model.completion_price
+                spent = float(usage_summary(backend="openrouter").get("month_cost") or 0.0)
+                if spent + estimate > budget:
+                    raise OpenRouterError("OpenRouter: залишку бюджету недостатньо для обмеженого режиму.", kind="budget")
+            body["provider"]["max_price"] = {"prompt": 0.15, "completion": 0.60}
+            # No alternate provider/model following a denial; server still
+            # enforces account-level restrictions and data_collection=deny.
+            body["provider"]["allow_fallbacks"] = False
         params = set(model.supported_parameters)
         if "temperature" in params:
             body["temperature"] = 0
@@ -829,7 +927,7 @@ class OpenRouterBackend:
             strategy=self.settings.openrouter_strategy,
             task=task,
         )
-        catalog = model_catalog()
+        catalog = self._generation_catalog()
         tier = route.initial_tier
         attempted: list[str] = []
         excluded = {str(value or "").strip().casefold() for value in skip_models if str(value or "").strip()}
@@ -950,6 +1048,12 @@ class OpenRouterBackend:
                     _quarantine_model(exc.model or model.id, str(exc))
                     excluded.add((exc.model or model.id).casefold())
                 # Never evade a security policy by changing model or backend.
+                if model is _DIRECT_MODEL and exc.kind in {"auth", "access_denied", "quota"}:
+                    global _DIRECT_ERROR, _DIRECT_UNTIL
+                    with _DIRECT_LOCK:
+                        _DIRECT_ERROR = exc
+                        _DIRECT_UNTIL = time.monotonic() + _DIRECT_TTL
+                    raise
                 if exc.kind in {"auth", "access_denied", "configuration", "budget"}:
                     raise
                 continue
@@ -981,11 +1085,17 @@ class OpenRouterBackend:
         raise OpenRouterError("OpenRouter не знайшов придатної моделі для AI-задачі.", kind="configuration")
 
     def probe(self) -> str:
+        global _DIRECT_KEY, _DIRECT_UNTIL, _DIRECT_ERROR
         verify_api_key()
         try:
             model_catalog(force=True, timeout=10.0)
         except OpenRouterError as exc:
+            if exc.kind == "access_denied":
+                self._direct_catalog(force=True)
+                return "OpenRouter: ключ і генерація підтверджені (GPT-OSS 120B); каталог недоступний (403). Обмежений режим."
             raise OpenRouterError(f"Ключ OpenRouter підтверджено. {exc}", kind=exc.kind) from None
+        with _DIRECT_LOCK:
+            _DIRECT_KEY, _DIRECT_UNTIL, _DIRECT_ERROR = "", 0.0, None
         try:
             return self._probe_generation()
         except OpenRouterError as exc:
