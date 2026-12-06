@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -62,6 +63,7 @@ class ModelInfo:
 _CATALOG_LOCK = threading.Lock()
 _CATALOG: tuple[ModelInfo, ...] = ()
 _CATALOG_AT = 0.0
+_CATALOG_KEY = ""
 _CATALOG_TTL = 6 * 60 * 60
 _EVENT_LOCK = threading.Lock()
 _DEAD_MODEL_LOCK = threading.Lock()
@@ -426,38 +428,100 @@ def _save_disk_catalog(models: tuple[ModelInfo, ...]) -> None:
     temp.replace(path)
 
 
-def model_catalog(*, force: bool = False, timeout: float = 20.0) -> tuple[ModelInfo, ...]:
-    global _CATALOG, _CATALOG_AT
-    now = time.time()
-    with _CATALOG_LOCK:
-        if _CATALOG and not force and now - _CATALOG_AT < _CATALOG_TTL:
-            return _CATALOG
+def _metadata_request(path: str, api_key: str, *, stage: str, timeout: float) -> dict:
+    """Official authenticated metadata endpoints; never log response bodies or keys."""
     try:
         response = fetch_url(
-            "https://openrouter.ai/api/v1/models",
-            headers={"Accept": "application/json"},
-            max_bytes=12 * 1024 * 1024,
-            allowed_content_types={"application/json"},
-            timeout=timeout,
-            max_redirects=0,
-            allow_http_errors=True,
+            "https://openrouter.ai/api/v1/" + path,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json",
+                     "X-Title": "UA FREE Content Tool V2"},
+            max_bytes=12 * 1024 * 1024 if path == "models" else 128 * 1024,
+            allowed_content_types=None, timeout=timeout, max_redirects=0, allow_http_errors=True,
         )
         if response.status >= 400:
-            raise OpenRouterError(f"Каталог OpenRouter: HTTP {response.status}.", kind="network")
-        parsed = _parse_catalog(response.json())
-        with _CATALOG_LOCK:
-            _CATALOG, _CATALOG_AT = parsed, now
+            status = response.status
+            kind = ("auth" if status == 401 else "access_denied" if status == 403
+                    else "quota" if status == 429 else "network" if status >= 500 else "bad_response")
+            suffix = (" Авторизацію відхилено." if status == 401 else
+                      " Доступ відхилено; точний обсяг обмеження невідомий." if status == 403 else "")
+            raise OpenRouterError(f"OpenRouter {stage}: HTTP {status}.{suffix}", kind=kind)
+        if response.status != 200 or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise OpenRouterError(f"OpenRouter {stage}: некоректна відповідь API.", kind="bad_response")
         try:
-            _save_disk_catalog(parsed)
-        except OSError:
-            pass
+            payload = response.json()
+        except Exception:
+            raise OpenRouterError(f"OpenRouter {stage}: некоректний JSON.", kind="bad_response") from None
+        if not isinstance(payload, dict):
+            raise OpenRouterError(f"OpenRouter {stage}: некоректна структура API.", kind="bad_response")
+        return payload
+    except OpenRouterError:
+        raise
+    except (NetworkError, OSError):
+        raise OpenRouterError(f"OpenRouter {stage}: мережева помилка або тайм-аут.", kind="network") from None
+
+
+def _metadata_event(stage: str, outcome: str, *, kind: str = "", detail: str = "") -> None:
+    _record_event(task=stage, tier="metadata", model="", outcome=outcome, kind=kind, detail=detail)
+
+
+def verify_api_key(*, timeout: float = 10.0) -> None:
+    key = load_openrouter_api_key()
+    if not key:
+        raise OpenRouterError("OpenRouter API key не налаштовано.", kind="configuration")
+    try:
+        payload = _metadata_request("key", key, stage="перевірка ключа", timeout=timeout)
+        if not isinstance(payload.get("data"), dict):
+            raise OpenRouterError("OpenRouter перевірка ключа: некоректна структура API.", kind="bad_response")
+    except OpenRouterError as exc:
+        _metadata_event("key_check", "failed", kind=exc.kind, detail=str(exc))
+        raise
+    _metadata_event("key_check", "ok")
+
+
+def model_catalog(*, force: bool = False, timeout: float = 20.0) -> tuple[ModelInfo, ...]:
+    global _CATALOG, _CATALOG_AT, _CATALOG_KEY
+    key = load_openrouter_api_key()
+    if not key:
+        raise OpenRouterError("OpenRouter API key не налаштовано.", kind="configuration")
+    key_scope = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _CATALOG_LOCK:
+        if _CATALOG and _CATALOG_KEY == key_scope and not force and now - _CATALOG_AT < _CATALOG_TTL:
+            return _CATALOG
+    try:
+        payload = _metadata_request("models", key, stage="каталог моделей", timeout=timeout)
+        try:
+            parsed = _parse_catalog(payload)
+        except (ValueError, TypeError, OverflowError):
+            raise OpenRouterError("OpenRouter каталог моделей: некоректні дані.", kind="bad_response") from None
+        with _CATALOG_LOCK:
+            _CATALOG, _CATALOG_AT, _CATALOG_KEY = parsed, now, key_scope
+            try:
+                _save_disk_catalog(parsed)
+            except OSError:
+                pass
+        _metadata_event("catalog", "ok")
         return parsed
-    except Exception:
-        cached = _load_disk_catalog()
-        if cached:
+    except OpenRouterError as exc:
+        _metadata_event("catalog", "failed", kind=exc.kind, detail=str(exc))
+        # An explicit access or quota refusal is not a connectivity failure.
+        # Do not try another endpoint, model, backend or stale catalog to evade it.
+        if exc.kind not in {"network", "bad_response"}:
             with _CATALOG_LOCK:
-                _CATALOG, _CATALOG_AT = cached, now
-            return cached
+                if _CATALOG_KEY == key_scope:
+                    _CATALOG, _CATALOG_AT, _CATALOG_KEY = (), 0.0, ""
+            raise
+        # Reuse only a previously fetched catalog for a transient failure. A
+        # manual diagnostic must report the actual current metadata failure.
+        if not force:
+            with _CATALOG_LOCK:
+                cached = _CATALOG if _CATALOG_KEY == key_scope else ()
+                cached = cached or _load_disk_catalog()
+                if cached:
+                    _CATALOG, _CATALOG_AT, _CATALOG_KEY = cached, now - _CATALOG_TTL + 300, key_scope
+            if cached:
+                _metadata_event("catalog", "cached", kind=exc.kind, detail="Останній збережений каталог; повторна перевірка через 5 хв.")
+                return cached
         raise
 
 
@@ -917,10 +981,21 @@ class OpenRouterBackend:
         raise OpenRouterError("OpenRouter не знайшов придатної моделі для AI-задачі.", kind="configuration")
 
     def probe(self) -> str:
+        verify_api_key()
+        try:
+            model_catalog(force=True, timeout=10.0)
+        except OpenRouterError as exc:
+            raise OpenRouterError(f"Ключ OpenRouter підтверджено. {exc}", kind=exc.kind) from None
+        try:
+            return self._probe_generation()
+        except OpenRouterError as exc:
+            raise OpenRouterError(f"Ключ і каталог OpenRouter підтверджено. Генерація: {exc}", kind=exc.kind, model=exc.model) from None
+
+    def _probe_generation(self) -> str:
         result = self.run(
             "Відповідай тільки словом OK.",
             max_output_tokens=16,
             timeout_seconds=30,
             task=AITask.CLASSIFY,
         )
-        return f"OpenRouter працює: {result.model}"
+        return f"OpenRouter працює: ключ, каталог і генерація підтверджені ({result.model})."
