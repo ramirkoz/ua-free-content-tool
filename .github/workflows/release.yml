@@ -234,6 +234,8 @@ jobs:
               assert not any(name.casefold().endswith((".sqlite3", ".db", ".log", ".env", ".wal", ".shm")) for name in names), "runtime data shipped"
               assert z.read("PUBLIC_VERSION.txt").decode("utf-8").strip() == version
               assert z.read("VERSION.txt").decode("utf-8").strip() == version
+              assert "START_OpenRouter_WARP.cmd" in names, "OpenRouter proxy launcher missing"
+              assert b"UA_FREE_OPENROUTER_WARP=1" in z.read("START_OpenRouter_WARP.cmd"), "invalid proxy launcher"
           print("RELEASE_ZIP_VALIDATION_OK")
           '@ | Set-Content validate_release_zip.py -Encoding utf8
           python validate_release_zip.py $portableZip $version

@@ -114,7 +114,7 @@ if Path(sys.executable).name.casefold() == "ua_free_content_tool.exe" and len(sy
 
 foreach ($file in @(
     "README.md", "PLATFORM_SETUP.md", "SECURITY_NOTES.md", "PORTABLE_MODE.md",
-    "VERSION.txt", "PUBLIC_VERSION.txt"
+    "VERSION.txt", "PUBLIC_VERSION.txt", "START_OpenRouter_WARP.cmd"
 )) {
     Copy-Item (Join-Path $repo $file) $appRoot
 }
