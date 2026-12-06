@@ -57,7 +57,7 @@ def _recent_access_denial(status: dict, *, now: datetime | None = None) -> bool:
             continue
         if age < timedelta(0) or age > timedelta(minutes=15):
             continue
-        if row.get("outcome") == "ok":
+        if row.get("outcome") == "ok" and (row.get("tier") not in {"metadata", "post_ai"} or row.get("task") == "generation_probe"):
             return False
         if row.get("outcome") == "failed" and row.get("kind") in {"auth", "access_denied"}:
             return True

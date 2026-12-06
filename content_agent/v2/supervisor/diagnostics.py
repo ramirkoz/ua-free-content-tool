@@ -599,17 +599,22 @@ def detect_incidents(status: dict[str, Any]) -> list[dict[str, str]]:
 
         recent_failures = [item for item in events[-16:] if fresh_failure(item)]
         access_failures = [item for item in recent_failures if item.get("kind") in {"auth", "access_denied"}]
-        # A 401/403 is not evidence of a model-level failure. Keep the access
-        # incident separate and close it after a later successful request.
-        latest_success = next((item for item in reversed(events) if isinstance(item, dict) and item.get("outcome") == "ok"), None)
-        if latest_success:
-            access_failures = [item for item in access_failures if str(item.get("timestamp", "")) > str(latest_success.get("timestamp", ""))]
+        # Metadata success is not inference success. Keep catalog degradation
+        # visible even when the independently checked generation is available.
+        last_catalog = next((item for item in reversed(events) if isinstance(item, dict) and item.get("task") == "catalog" and item.get("outcome") in {"ok", "failed"}), None)
+        generation_success_index = next((i for i in range(len(events)-1, -1, -1) if isinstance(events[i], dict) and events[i].get("outcome") == "ok" and (events[i].get("tier") not in {"metadata", "post_ai"} or events[i].get("task") == "generation_probe")), -1)
+        generation_success = events[generation_success_index] if generation_success_index >= 0 else None
+        if generation_success is not None:
+            later = events[generation_success_index+1:]
+            access_failures = [item for item in access_failures if any(item is row for row in later)]
         if access_failures:
             out.append({
-                "severity": "WARNING",
+                "severity": "CRITICAL",
                 "code": "OPENROUTER_ACCESS_DENIED",
-                "detail": "OpenRouter відхилив доступ; перевірте ключ/дозволи. Обсяг обмеження не встановлено; автоматичного обходу немає.",
+                "detail": "Активний OpenRouter: доступ відхилено; доступність генерації не підтверджено. Етап: " + str(access_failures[-1].get("task", "unknown")),
             })
+        elif last_catalog and last_catalog.get("outcome") == "failed" and last_catalog.get("kind") == "access_denied" and generation_success and str(generation_success.get("timestamp", "")) >= str(last_catalog.get("timestamp", "")):
+            out.append({"severity": "WARNING", "code": "OPENROUTER_CATALOG_DEGRADED", "detail": "Каталог HTTP 403; незалежна генерація підтверджена. Обмежений режим."})
         recent_failures = [item for item in recent_failures if item.get("kind") not in {"auth", "access_denied"}]
         if len(recent_failures) >= 3:
             chain = " | ".join(
