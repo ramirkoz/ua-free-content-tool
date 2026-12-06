@@ -37,6 +37,8 @@ def test_rc51_error_taxonomy_is_explicit_and_complete() -> None:
 
     assert {item.value for item in AIErrorKind} == {
         "auth",
+        "access_denied",
+        "budget",
         "quota",
         "configuration",
         "model",

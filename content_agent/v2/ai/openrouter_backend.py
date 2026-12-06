@@ -694,12 +694,26 @@ class OpenRouterBackend:
             },
             body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             max_bytes=8 * 1024 * 1024,
-            allowed_content_types={"application/json"},
+            # Inspect HTTP denial status even for a non-JSON error body.
+            allowed_content_types=None,
             timeout=max(8, int(timeout_seconds)),
             max_redirects=0,
             allow_http_errors=True,
         )
-        payload = response.json() if response.body else {}
+        # Access denial is not proof of a model-specific fault. Never parse
+        # or log raw denial bodies, which can include sensitive metadata.
+        if response.status in {401, 403}:
+            status = response.status
+            message = (
+                "OpenRouter HTTP 401: авторизацію відхилено. Перевірте API key."
+                if status == 401 else
+                "OpenRouter HTTP 403: доступ відхилено політикою або дозволами; точний обсяг обмеження невідомий."
+            )
+            raise OpenRouterError(message, kind="auth" if status == 401 else "access_denied", model=model.id)
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if response.status < 400 and content_type != "application/json":
+            raise OpenRouterError("OpenRouter: відповідь не JSON.", kind="bad_response", model=model.id)
+        payload = response.json() if response.body and content_type == "application/json" else {}
         if response.status >= 400:
             detail = ""
             if isinstance(payload, dict):
@@ -710,7 +724,6 @@ class OpenRouterBackend:
                     detail = str(error)
             kind = (
                 "quota" if response.status == 429
-                else "auth" if response.status in {401, 403}
                 else "network" if response.status >= 500
                 else "bad_response"
             )
@@ -872,7 +885,8 @@ class OpenRouterBackend:
                 if exc.kind == "bad_response" and "http 404" in detail_cf and "no endpoints found" in detail_cf:
                     _quarantine_model(exc.model or model.id, str(exc))
                     excluded.add((exc.model or model.id).casefold())
-                if exc.kind in {"auth", "configuration", "budget"}:
+                # Never evade a security policy by changing model or backend.
+                if exc.kind in {"auth", "access_denied", "configuration", "budget"}:
                     raise
                 continue
             except NetworkError as exc:

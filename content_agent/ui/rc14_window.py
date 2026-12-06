@@ -256,6 +256,8 @@ class MainWindow(Rc13Window):
             self.config.threads_app_secret = app_secret
             self.config.meta_app_id = self.config.facebook_app_id or self.config.threads_app_id
             self.config.meta_app_secret = self.config.facebook_app_secret or self.config.threads_app_secret
+            # A verified reconnect must restore the publishing destination, not just the token.
+            self.config.threads_enabled = True
             self.config.threads_token = str(final_token)
             self.config.threads_token_expires_at = str(expires_at)
             self.config.threads_token_refreshed_at = datetime.now(KYIV).isoformat(timespec="seconds")

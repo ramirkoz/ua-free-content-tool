@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
+import threading
+import time
 from urllib.parse import urlencode
 
 from .network import NetworkError, fetch_url
@@ -40,6 +43,44 @@ def _error_detail(response: object) -> str:
     return detail
 
 
+# Cache only explicit permission denials, never a token or a zero trend count.
+# The explicit probe always makes a live request and clears the pause on success.
+_KEYWORD_DENIAL_SECONDS = 900.0
+_keyword_lock = threading.Lock()
+_keyword_denials: dict[str, tuple[float, str]] = {}
+
+
+def is_keyword_permission_denial(detail: str) -> bool:
+    text = str(detail or "").casefold()
+    return any(marker in text for marker in (
+        "application does not have permission", "missing threads_keyword_search",
+        "permission denied", "insufficient permission", "requires threads_keyword_search",
+        "does not have the permission", "not authorized to access keyword_search",
+        "advanced access required",
+    ))
+
+
+def _keyword_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _record_keyword_denial(token: str, detail: str) -> None:
+    with _keyword_lock:
+        now = time.monotonic()
+        for key, (until, _) in list(_keyword_denials.items()):
+            if until <= now:
+                _keyword_denials.pop(key, None)
+        _keyword_denials[_keyword_key(token)] = (now + _KEYWORD_DENIAL_SECONDS, detail[:500])
+        if len(_keyword_denials) > 16:
+            _keyword_denials.pop(next(iter(_keyword_denials)))
+
+
+def _cached_keyword_denial(token: str) -> str:
+    with _keyword_lock:
+        until, detail = _keyword_denials.get(_keyword_key(token), (0.0, ""))
+        return detail if until > time.monotonic() else ""
+
+
 def check_threads_keyword_access(token: str, query: str = "Україна") -> tuple[bool, str]:
     """Check whether a Threads token can call keyword_search without exposing it."""
     token = token.strip()
@@ -67,13 +108,18 @@ def check_threads_keyword_access(token: str, query: str = "Україна") -> t
     except NetworkError as exc:
         return False, str(exc)
     if response.status >= 400:
-        return False, _error_detail(response)
+        detail = _error_detail(response).replace(token, "[redacted]")
+        if is_keyword_permission_denial(detail):
+            _record_keyword_denial(token, detail)
+        return False, detail
     try:
         payload = response.json()
     except Exception:
         return False, "Threads повернув неочікувану відповідь."
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         return False, "Threads не повернув список результатів."
+    with _keyword_lock:
+        _keyword_denials.pop(_keyword_key(token), None)
     return True, "Дозвіл threads_keyword_search працює."
 
 
@@ -101,6 +147,10 @@ def threads_keyword_sample(
             break
     if not token or not unique_queries:
         return ThreadsTrendSample(None, {}, "Немає токена або пошукових запитів.")
+
+    denied = _cached_keyword_denial(token)
+    if denied:
+        return ThreadsTrendSample(None, {}, "Meta обмежує пошук трендів (тимчасова пауза): " + denied)
 
     all_ids: set[str] = set()
     per_query: dict[str, int] = {}
@@ -137,7 +187,11 @@ def threads_keyword_sample(
                 errors.append(f"{query}: {exc}")
                 continue
             if response.status >= 400:
-                errors.append(f"{query}: {_error_detail(response)}")
+                detail = _error_detail(response).replace(token, "[redacted]")
+                if is_keyword_permission_denial(detail):
+                    _record_keyword_denial(token, detail)
+                    return ThreadsTrendSample(None, {}, "Meta обмежує пошук трендів: " + detail)
+                errors.append(f"{query}: {detail}")
                 continue
             try:
                 payload = response.json()

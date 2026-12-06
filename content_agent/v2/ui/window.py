@@ -575,7 +575,7 @@ class MainWindow(LegacyMainWindow):
             return
         def action() -> object:
             backend = OpenRouterBackend(load_backend_settings())
-            return backend.test_connection()
+            return backend.probe()
         def success(result: object) -> None:
             self.v2_openrouter_status_var.set(str(result))
             self.refresh_v2_ai_status()

@@ -59,6 +59,8 @@ def _error_kind(exc: BaseException) -> AIErrorKind:
     explicit = str(getattr(exc, "kind", "") or "").strip().casefold()
     aliases = {
         "auth": AIErrorKind.AUTH,
+        "access_denied": AIErrorKind.ACCESS_DENIED,
+        "budget": AIErrorKind.BUDGET,
         "quota": AIErrorKind.QUOTA,
         "configuration": AIErrorKind.CONFIGURATION,
         "model": AIErrorKind.MODEL,
@@ -76,7 +78,9 @@ def _error_kind(exc: BaseException) -> AIErrorKind:
         return AIErrorKind.CANCELLED
     if any(token in text for token in ("timeout", "timed out", "перевищено ліміт")):
         return AIErrorKind.TIMEOUT
-    if any(token in text for token in ("unauthorized", "authentication", "http 401", "http 403", "не авториз")):
+    if "http 403" in text:
+        return AIErrorKind.ACCESS_DENIED
+    if any(token in text for token in ("unauthorized", "authentication", "http 401", "не авториз")):
         return AIErrorKind.AUTH
     if any(token in text for token in ("quota", "usage limit", "billing", "daily quota")):
         return AIErrorKind.QUOTA

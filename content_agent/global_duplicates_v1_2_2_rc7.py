@@ -19,6 +19,8 @@ from .global_duplicates_v1_2_2_rc6 import (
 )
 from .global_duplicates_v1_3_rc6 import DuplicateCluster, _clean_title, _plain_group_text, _select_non_overlapping, _tokens
 from .models import NewsGroup
+from .v2.ai.contracts import AIErrorKind
+from .v2.ai.service import AIServiceError
 
 logger = logging.getLogger("content_agent.duplicates")
 
@@ -437,6 +439,7 @@ def find_global_duplicate_clusters(
     proposals: list[DuplicateCluster] = []
     batches = _build_ai_batches(groups, edges)
     ai_successes = 0
+    ai_stop_reason = ""
 
     for batch_index, batch in enumerate(batches, start=1):
         _check_cancel(cancel_event)
@@ -476,23 +479,45 @@ def find_global_duplicate_clusters(
             )
         except DuplicateSearchCancelled:
             raise
+        except AIServiceError as exc:
+            _check_cancel(cancel_event)
+            if exc.kind == AIErrorKind.CANCELLED:
+                raise DuplicateSearchCancelled("Пошук об'єднань скасовано користувачем.") from exc
+            logger.warning("Global duplicate V2 AI batch=%d failed kind=%s", batch_index, exc.kind)
+            if exc.kind in {AIErrorKind.AUTH, AIErrorKind.ACCESS_DENIED, AIErrorKind.CONFIGURATION, AIErrorKind.BUDGET, AIErrorKind.QUOTA}:
+                ai_stop_reason = {
+                    AIErrorKind.AUTH: "AI: авторизацію відхилено",
+                    AIErrorKind.ACCESS_DENIED: "AI: доступ відхилено (403)",
+                    AIErrorKind.CONFIGURATION: "AI: потрібні налаштування",
+                    AIErrorKind.BUDGET: "AI: бюджет вичерпано",
+                    AIErrorKind.QUOTA: "AI: ліміт вичерпано",
+                }[exc.kind]
+                break
+            ai_stop_reason = "AI: перевірка неповна"
+            continue
         except AIRouterError as exc:
             logger.warning("Global duplicate AI batch=%d failed: %s", batch_index, str(exc)[:500])
             # Do not spend the rest of the deadline repeatedly proving that every
             # provider is unavailable. The deterministic candidates remain useful.
+            ai_stop_reason = "AI: перевірка неповна"
             if "Немає доступного AI-провайдера" in str(exc):
                 break
             continue
 
+    _check_cancel(cancel_event)
     combined = _select_non_overlapping([*proposals, *local_all])
     if ai_successes:
-        _LAST_DUPLICATE_SEARCH_MODE = "AI Router + локальний prefilter"
+        _LAST_DUPLICATE_SEARCH_MODE = "AI + локальний prefilter"
     else:
         _LAST_DUPLICATE_SEARCH_MODE = "локальний prefilter без AI"
+    if ai_successes < len(batches) and not ai_stop_reason:
+        ai_stop_reason = "AI: перевірка неповна"
+    if ai_stop_reason:
+        _LAST_DUPLICATE_SEARCH_MODE += f" · {ai_stop_reason}; ручне підтвердження"
     logger.info(
         "Global duplicate search done groups=%d edges=%d local=%d ai=%d result=%d elapsed=%.2fs",
         len(groups), len(edges), len(local_all), len(proposals), len(combined), time.monotonic() - started,
     )
     if progress:
-        progress(f"Готово: {len(combined)} кандидатів на об'єднання.")
+        progress(f"Готово: {len(combined)} кандидатів на об'єднання. {_LAST_DUPLICATE_SEARCH_MODE}.")
     return combined

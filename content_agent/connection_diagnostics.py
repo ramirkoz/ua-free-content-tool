@@ -25,15 +25,16 @@ from .platform_setup import (
     inspect_telegram_bot,
     inspect_threads_token,
 )
-from .trends import check_threads_keyword_access
+from .trends import check_threads_keyword_access, is_keyword_permission_denial
 
 STATUS_OK = "ok"
 STATUS_REPLACE = "replace"
 STATUS_ATTENTION = "attention"
 STATUS_TEMPORARY = "temporary"
 STATUS_NOT_CONFIGURED = "not_configured"
+STATUS_LIMITED = "limited"
 
-# The five live checks run in parallel. 45 seconds is deliberately longer than the
+# The live checks run in parallel. 45 seconds is deliberately longer than the
 # longest normal platform probe (Telegram performs several 12 s requests), but it
 # prevents one provider from making the whole diagnostics panel look frozen forever.
 DIAGNOSTIC_HARD_TIMEOUT_SECONDS = 45.0
@@ -64,6 +65,10 @@ class ConnectionDiagnosticsReport:
     @property
     def action_items(self) -> tuple[ConnectionDiagnostic, ...]:
         return tuple(item for item in self.items if item.requires_user_action)
+
+    @property
+    def limited_items(self) -> tuple[ConnectionDiagnostic, ...]:
+        return tuple(item for item in self.items if item.status == STATUS_LIMITED)
 
     @property
     def temporary_items(self) -> tuple[ConnectionDiagnostic, ...]:
@@ -207,32 +212,35 @@ def _probe_threads(config: AppConfig) -> _ProbeResult:
         return _ProbeResult(_not_configured("threads", "Threads", "Access token не збережено."))
     try:
         profile = inspect_threads_token(config.threads_token)
-        trend_detail = ""
-        trend_status = STATUS_OK
-        if config.threads_trend_search_enabled:
-            available, detail = check_threads_keyword_access(config.threads_token)
-            if available:
-                trend_detail = " Пошук трендів також працює."
-            elif _contains(detail, _NETWORK_MARKERS):
-                trend_status = STATUS_TEMPORARY
-                trend_detail = f" Профіль працює, але пошук трендів тимчасово не перевірено: {detail}"
-            else:
-                trend_status = STATUS_REPLACE
-                trend_detail = (
-                    " Профіль працює, але для пошуку трендів потрібен токен із дозволом "
-                    f"threads_keyword_search: {detail}"
-                )
         return _ProbeResult(
             ConnectionDiagnostic(
-                "threads",
-                "Threads",
-                trend_status,
-                f"Профіль @{profile.username or profile.id} підтверджено.{trend_detail}",
+                "threads", "Threads", STATUS_OK,
+                f"Профіль @{profile.username or profile.id} підтверджено. Токен профілю актуальний; право публікації перевіряється окремо під час публікації.",
             ),
             threads_profile=profile,
         )
     except PlatformSetupError as exc:
         return _ProbeResult(_platform_error_item("threads", "Threads", exc))
+
+
+def _probe_threads_trends(config: AppConfig) -> _ProbeResult:
+    key, label = "threads_trends", "Threads · пошук трендів"
+    if not config.threads_trend_search_enabled:
+        return _ProbeResult(_not_configured(key, label, "Пошук трендів вимкнено в налаштуваннях."))
+    if not config.threads_token.strip():
+        return _ProbeResult(_not_configured(key, label, "Профіль Threads не підключено."))
+    available, detail = check_threads_keyword_access(config.threads_token)
+    if available:
+        return _ProbeResult(ConnectionDiagnostic(key, label, STATUS_OK, "Дозвіл threads_keyword_search працює."))
+    if is_keyword_permission_denial(detail):
+        return _ProbeResult(ConnectionDiagnostic(
+            key, label, STATUS_LIMITED,
+            "Meta обмежує threads_keyword_search. Перевірте доступ застосунку й дозволи токена (за потреби App Review). Це не доказ недійсного токена профілю; публікація незалежна. " + detail,
+        ))
+    return _ProbeResult(ConnectionDiagnostic(
+        key, label, STATUS_TEMPORARY,
+        "Пошук трендів не підтверджено; перевірка профілю незалежна. " + detail,
+    ))
 
 
 def _probe_linkedin(config: AppConfig) -> _ProbeResult:
@@ -321,6 +329,7 @@ def _probe_google_drive(config: AppConfig) -> _ProbeResult:
 _PROBES: tuple[tuple[str, str, Callable[[AppConfig], _ProbeResult]], ...] = (
     ("facebook", "Facebook", _probe_facebook),
     ("threads", "Threads", _probe_threads),
+    ("threads_trends", "Threads · пошук трендів", _probe_threads_trends),
     ("linkedin", "LinkedIn", _probe_linkedin),
     ("telegram", "Telegram", _probe_telegram),
     ("google_drive", "Google Drive", _probe_google_drive),
