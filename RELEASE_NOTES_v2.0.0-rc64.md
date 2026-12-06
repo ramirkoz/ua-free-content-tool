@@ -1,0 +1,3 @@
+# UA FREE Content Tool 2.0.0-rc64
+
+Targeted Threads diagnostics hotfix on top of RC63. A valid profile token was incorrectly marked for replacement because Meta denied optional keyword search. Profile and optional trend search now have independent read-only probes and UI rows. Explicit permission denial is informational, never a publication auth failure; genuine token invalidation remains actionable. Trend analysis pauses 15 minutes after explicit denial, returns unavailable (not zero); explicit probe remains live and successful recheck clears pause. No bypass of Meta permissions; publication access remains subject to Meta. Preserve credentials, settings, database, destinations, publishing behavior and all RC63 fixes. Native Windows release and live acceptance pending.

@@ -20,6 +20,7 @@ from ..collectors import collect_source
 from ..config import AppConfig, ConfigError, load_config, save_config
 from ..connection_diagnostics import (
     STATUS_ATTENTION,
+    STATUS_LIMITED,
     STATUS_NOT_CONFIGURED,
     STATUS_OK,
     STATUS_REPLACE,
@@ -82,7 +83,7 @@ from ..publication_metrics import (
 from ..rewriter import platform_texts_from_base, rewrite_article_with_fallback
 from ..scheduling import KYIV, next_publish_slot, parse_iso
 from ..topic_search import build_topic_prompt, index_topic_candidate_rows, merge_local_and_ollama, parse_topic_matches
-from ..trends import ThreadsTrendSample, check_threads_keyword_access, threads_keyword_sample
+from ..trends import ThreadsTrendSample, check_threads_keyword_access, is_keyword_permission_denial, threads_keyword_sample
 from ..worker import PublicationWorker, WorkerResult
 from ..version import APP_VERSION
 from .editing import install_edit_support
@@ -100,6 +101,7 @@ DIAGNOSTIC_STATUS_LABELS = {
     STATUS_OK: "актуальний",
     STATUS_REPLACE: "замінити токен",
     STATUS_ATTENTION: "перевірити права",
+    STATUS_LIMITED: "обмеження доступу Meta",
     STATUS_TEMPORARY: "тимчасово не перевірено",
     STATUS_NOT_CONFIGURED: "не налаштовано",
 }
@@ -3951,6 +3953,7 @@ class MainWindow:
         status_vars = {
             "facebook": getattr(self, "meta_status_var", None),
             "threads": getattr(self, "threads_status_var", None),
+            "threads_trends": getattr(self, "threads_search_status_var", None),
             "linkedin": getattr(self, "linkedin_status_var", None),
             "telegram": getattr(self, "telegram_status_var", None),
             "google_drive": getattr(self, "google_status_var", None),
@@ -3975,6 +3978,7 @@ class MainWindow:
 
         action_items = report.action_items
         temporary_items = report.temporary_items
+        limited_items = report.limited_items
         checked = [item for item in report.items if item.status != STATUS_NOT_CONFIGURED]
         if action_items:
             names = ", ".join(item.label for item in action_items)
@@ -3988,8 +3992,12 @@ class MainWindow:
             names = ", ".join(item.label for item in temporary_items)
             summary = f"Частину підключень тимчасово не перевірено: {names}. Токени не відхилено."
             self.set_status(summary)
+        elif limited_items:
+            names = ", ".join(item.label for item in limited_items)
+            summary = f"Окремі функції обмежено: {names}. Токени профілів не відхилено."
+            self.set_status(summary)
         elif checked:
-            summary = "Усі налаштовані токени й права актуальні на момент перевірки."
+            summary = "Усі налаштовані підключення пройшли діагностику."
             self.set_status(summary)
         else:
             summary = "Платформи ще не налаштовано."
@@ -4014,6 +4022,8 @@ class MainWindow:
             details = [summary]
             if temporary_items:
                 details.extend(f"• {item.label}: {item.message}" for item in temporary_items)
+            if limited_items:
+                details.extend(f"• {item.label}: {item.message}" for item in limited_items)
             self.msg.showinfo(
                 "Діагностика підключень",
                 "\n\n".join(details),
@@ -4376,6 +4386,14 @@ class MainWindow:
                 "Пошук трендів Threads: НЕ ПІДКЛЮЧЕНО. "
                 f"{detail}"
             )
+            if is_keyword_permission_denial(detail):
+                self.threads_search_status_var.set("Пошук трендів Threads: обмежено Meta. Підключення профілю незалежне.")
+                self.msg.showinfo(
+                    "Threads · пошук трендів",
+                    "Meta обмежує доступ до пошуку. Перевірте threads_keyword_search / App Review. Не замінюйте справний токен лише через цю помилку.\n\n" + str(detail),
+                    parent=getattr(self, "root", None),
+                )
+                return
             self.msg.showwarning(
                 "Threads",
                 "Пошук трендів не підключено.\n\n" + str(detail),

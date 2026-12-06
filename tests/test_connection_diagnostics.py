@@ -73,7 +73,8 @@ def test_diagnostics_distinguishes_bad_tokens_permissions_and_network(
     statuses = {item.key: item.status for item in report.items}
     assert statuses == {
         "facebook": STATUS_REPLACE,
-        "threads": STATUS_TEMPORARY,
+        "threads": STATUS_OK,
+        "threads_trends": STATUS_TEMPORARY,
         "linkedin": STATUS_OK,
         "telegram": STATUS_ATTENTION,
         "google_drive": STATUS_REPLACE,
@@ -81,7 +82,7 @@ def test_diagnostics_distinguishes_bad_tokens_permissions_and_network(
     telegram = next(item for item in report.items if item.key == "telegram")
     assert "права" in telegram.message.lower()
     threads = next(item for item in report.items if item.key == "threads")
-    assert "токен автоматично" not in threads.message.lower() or "профіль працює" in threads.message.lower()
+    assert "підтверджено" in threads.message.lower()
 
 
 def test_diagnostics_returns_refreshed_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
