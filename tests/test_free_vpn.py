@@ -15,7 +15,7 @@ class DirectoryTests(unittest.TestCase):
     def test_preferences_and_invalid_rows(self):
         relays = vpn.parse_directory(directory([
             'vpn123.opengw.net,8.8.8.8,900,30,JP,',
-            'vpn456.opengw.net,1.1.1.1,800,80,UA,',
+            'vpn456,1.1.1.1,800,80,UA,',
             'vpn123.opengw.net,8.8.8.8,900,10,JP,',
             'vpn789.opengw.net,9.9.9.9,100,20,PL,',
             'vpn666.opengw.net,127.0.0.1,999,1,UA,',
@@ -23,6 +23,7 @@ class DirectoryTests(unittest.TestCase):
             'vpn9.opengw.net,8.8.4.4,999,broken,UA,',
         ]))
         self.assertEqual([r.country for r in relays], ['UA', 'PL', 'JP'])
+        self.assertEqual(relays[0].host, 'vpn456.opengw.net')
 
     def test_bad_document(self):
         with self.assertRaises(vpn.FreeVPNError):
