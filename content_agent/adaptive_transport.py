@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .adaptive_network import AdaptiveNetworkCore, Outcome, Route
 from .transport_profile import machine_profile, transport_snapshot
+from .network_selftest import check_key
 
 APPROVAL_ENV = "UA_FREE_APPROVED_LOCAL_PROXY"
 SERVICE = "openrouter"
@@ -102,6 +103,31 @@ class AdaptiveTransport:
                     is_completion=urlsplit(url).path == "/api/v1/chat/completions",
                     timeout=float(kwargs.get("timeout", 30))):
                 raise self._unavailable_error("Authorized transport capability changed")
+            # Qualification is not authorization to evade a provider refusal.
+            # Recheck the actual credential on the direct path before routing
+            # a paid request, then verify it on the approved route separately.
+            if self._profile is not None and urlsplit(url).path == "/api/v1/chat/completions":
+                headers = kwargs.get("headers") or {}
+                auth = next((str(v) for k, v in headers.items()
+                             if str(k).lower() == "authorization"), "")
+                if not auth.startswith("Bearer ") or not auth[7:].strip():
+                    raise self._unavailable_error("OpenRouter credential unavailable for route qualification")
+                key = auth[7:].strip()
+                direct_auth = check_key(self._fetch, key, self._connectivity_error)
+                if direct_auth.state == "AUTHENTICATED":
+                    self.invalidate()
+                    return self._fetch(url, **kwargs)
+                if direct_auth.state != "NETWORK_UNREACHABLE":
+                    raise self._unavailable_error("OpenRouter direct authorization not confirmed; no route change")
+                def secure_fetch(target, **options):
+                    options["openrouter_local_proxy"] = True
+                    return self._fetch(target, **options)
+                secure_auth = check_key(secure_fetch, key, self._connectivity_error)
+                if secure_auth.state != "AUTHENTICATED":
+                    raise self._unavailable_error("OpenRouter approved route authorization not confirmed")
+                if not self._approved() or not self._profile().supports(
+                        is_completion=True, timeout=float(kwargs.get("timeout", 30))):
+                    raise self._unavailable_error("Authorized transport capability changed")
             kwargs["openrouter_local_proxy"] = True
         elif decision.direct == Outcome.NETWORK:
             # No proven route. Do not send the application request.

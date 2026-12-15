@@ -20,7 +20,7 @@ def test_metadata_only_capability(kind):
 
 
 @pytest.mark.parametrize("change", [{"Schema": True}, {"Enabled": 0},
-    {"Port": 12345}, {"Transport": "GLOBAL_VPN"}, {"Schema": 2}])
+    {"Port": 12345}, {"Transport": "GLOBAL_VPN"}, {"Schema": 3}])
 def test_invalid_machine_profile_fails_closed(change):
     v = profile()
     v.update(change)

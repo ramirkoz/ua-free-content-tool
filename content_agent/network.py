@@ -372,6 +372,7 @@ def _fetch_url_raw(
 from .adaptive_transport import AdaptiveTransport
 from .tunnel_lifecycle import TunnelLifecycle
 from .transport_profile import machine_profile
+from .network_selftest import DirectSelfTest
 
 _adaptive_transport = AdaptiveTransport(lambda url, **kwargs: _fetch_url_raw(url, **kwargs), RouteConnectivityError, NetworkError, lifecycle=TunnelLifecycle(), profile=machine_profile)
 
@@ -381,8 +382,15 @@ def fetch_url(url: str, **kwargs) -> HttpResponse:
     return _adaptive_transport.fetch(url, **kwargs)
 
 
+_direct_selftest = DirectSelfTest(lambda url, **kwargs: _fetch_url_raw(url, **kwargs), RouteConnectivityError)
+
+
+def schedule_network_selftest(api_key: str) -> None:
+    _direct_selftest.schedule(api_key)
+
+
 def adaptive_network_status() -> dict:
-    return _adaptive_transport.snapshot()
+    return {**_adaptive_transport.snapshot(), "direct_key_selftest": _direct_selftest.snapshot()}
 
 
 def invalidate_adaptive_network() -> None:

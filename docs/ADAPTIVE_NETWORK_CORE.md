@@ -80,3 +80,28 @@ bf4cefa2ff0aa1c3ba11be292e2615f13494ae5a (existing CI failures must be resolved)
 - Phase 2B Content Tool Windows CI 49580952266 SUCCESS. Historical RC54–60
   gates failed; Autopilot 49580924970 regression failures remain unresolved.
   New tests/CI are not passed until observed. No version/package promotion.
+
+## Phase 2D — long-request capability and automatic direct self-test (draft)
+- Cloudflare One local proxy documented 10-second limit reconfirmed. Ordinary
+  WARP and unqualified external local proxy remain metadata-only.
+- Optional administrator-provisioned EXTERNAL_QUALIFIED profile (schema 2,
+  loopback port 40000, MaxRequestSeconds DWORD 30–600, QualifiedUntilUtc
+  DWORD epoch, future at most 30 days). Admission requires explicit valid
+  capability at dispatch. It represents administrator qualification, NOT
+  live verification by our software. No service or qualifying endpoint has
+  been provisioned by this change. Existing external transport is not
+  started/stopped by either app.
+- Automatic non-billable authenticated GET /api/v1/key direct self-test in
+  both supervisors, even when no proxy is configured. Single worker per
+  application, key-change generation fencing, sanitized status only,
+  300s normal/900s access or quota retry. No credentials or response body in
+  telemetry. No alternate route activated by the self-test. No replay.
+- Official references: https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key
+  https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/configure/modes/
+  https://github.com/OpenRouterTeam/docs/blob/main/api_reference/errors-and-debugging.mdx
+- Phase 2C Content Tool Windows CI 49584016256 and Logic CI 49584016282 PASS;
+  historical gates still fail. Autopilot 49584075589 FAILED; prior 9 editorial
+  contract failures are not relaxed. No installer, live test, release or
+  production change. Remaining genuine dependency: authorized working
+  long-request egress transport, Windows installation/ownership and live
+  route qualification; explicit OpenRouter 403 requires provider resolution.

@@ -3,12 +3,13 @@
 A signed installer/administrator owns HKLM configuration; applications never
 write it, accept VPN terms, alter routing, or acquire privileges. An absent or
 invalid profile is DIRECT only. No generic proxy capability is inferred from
-an open port. Managed WARP is limited to metadata in this candidate.
+an open port. Managed WARP is limited to metadata. Qualified external transport is optional.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import time
 
 REGISTRY_PATH = r"SOFTWARE\UA FREE\AdaptiveNetwork"
 APPROVAL_ENV = "UA_FREE_APPROVED_LOCAL_PROXY"
@@ -21,28 +22,41 @@ class TransportProfile:
     max_request_seconds: int = 0
     source: str = "default"
     reason: str = "NOT_PROVISIONED"
+    qualified_until: int = 0
 
     @property
     def approved(self) -> bool:
-        return self.kind in {"WARP_LOCAL", "EXTERNAL_LOCAL"}
+        return self.kind in {"WARP_LOCAL", "EXTERNAL_LOCAL", "EXTERNAL_QUALIFIED"}
 
     @property
     def managed(self) -> bool:
         return self.kind == "WARP_LOCAL"
 
     def supports(self, *, is_completion: bool, timeout: float) -> bool:
-        # No live qualification of a long-running transport yet. Do not
-        # submit paid completions via the 10-second WARP/unknown route.
-        return (self.approved and not is_completion
-                and 0 < timeout <= self.max_request_seconds)
+        if not self.approved or not 0 < timeout <= self.max_request_seconds:
+            return False
+        if self.kind == "EXTERNAL_QUALIFIED":
+            return time.time() < self.qualified_until
+        return not is_completion
 
 
 def parse_profile(values: dict) -> TransportProfile:
-    if (type(values.get("Schema")) is not int or values["Schema"] != 1
+    if (type(values.get("Schema")) is not int or values["Schema"] not in (1, 2)
             or type(values.get("Enabled")) is not int or values["Enabled"] != 1
             or type(values.get("Port")) is not int or values["Port"] != 40000):
         return TransportProfile(source="machine", reason="PROFILE_INVALID_OR_DISABLED")
     kind = values.get("Transport")
+    if kind == "EXTERNAL_QUALIFIED":
+        duration = values.get("MaxRequestSeconds")
+        until = values.get("QualifiedUntilUtc")
+        now = time.time()
+        # Only a privileged deployment profile can assert measured capability.
+        # This is administrator evidence, not a claim that the app tested it.
+        if (values["Schema"] != 2 or type(duration) is not int
+                or not 30 <= duration <= 600 or type(until) is not int
+                or not now < until <= now + 30 * 86400):
+            return TransportProfile(source="machine", reason="QUALIFICATION_INVALID_OR_EXPIRED")
+        return TransportProfile(kind, duration, "machine", "ADMIN_QUALIFIED", until)
     if kind not in ("WARP_LOCAL", "EXTERNAL_LOCAL"):
         return TransportProfile(source="machine", reason="PROFILE_TRANSPORT_UNSUPPORTED")
     return TransportProfile(kind, 10, "machine", "METADATA_ONLY")
@@ -65,6 +79,15 @@ def _read_machine_values():
                     values[name] = value
                 except OSError:
                     return {}
+            if values["Transport"] == "EXTERNAL_QUALIFIED":
+                for name in ("MaxRequestSeconds", "QualifiedUntilUtc"):
+                    try:
+                        value, kind = winreg.QueryValueEx(key, name)
+                        if kind != winreg.REG_DWORD:
+                            return {}
+                        values[name] = value
+                    except OSError:
+                        return {}
             return values
     except FileNotFoundError:
         return None
@@ -88,4 +111,6 @@ def transport_snapshot() -> dict:
     p = machine_profile()
     return {"kind": p.kind, "source": p.source, "reason": p.reason,
             "max_request_seconds": p.max_request_seconds,
-            "paid_completion_qualified": False}
+            "paid_completion_qualified": p.supports(is_completion=True, timeout=30),
+            "qualification_source": "administrator" if p.kind == "EXTERNAL_QUALIFIED" else "none",
+            "qualified_until_utc": p.qualified_until or None}
