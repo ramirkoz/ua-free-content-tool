@@ -23,6 +23,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from io import StringIO
+from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 DIRECTORY = "https://www.vpngate.net/api/iphone/"
@@ -44,6 +45,7 @@ class Relay:
     country: str
     ping: int
     score: int
+    port: int = 443
 
 
 def parse_directory(raw: bytes) -> list[Relay]:
@@ -76,23 +78,74 @@ def parse_directory(raw: bytes) -> list[Relay]:
     return sorted(result.values(), key=lambda r: (r.country != "UA", r.country not in EUROPE, r.ping or 10001, -r.score, r.host))
 
 
-def discover(*, timeout=12.0) -> list[Relay]:
-    """Fetch one official directory over verified TLS, no redirects or proxy env."""
+class _DirectoryText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def parse_sstp_html(raw: bytes, metadata=()) -> list[Relay]:
+    """The official HTML directory expressly advertises SSTP hosts and ports.
+
+    CSV provides quality metadata but does not specify SSTP port availability.
+    Never treat a listed OpenVPN port as an SSTP port.
+    """
+    if len(raw) > MAX_DIRECTORY_BYTES:
+        raise FreeVPNError("VPN directory too large")
+    parser = _DirectoryText()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    text = " ".join(parser.parts)
+    known = {item.host: item for item in metadata}
+    out = {}
+    for match in re.finditer(r"SSTP\s+Hostname\s*:\s*((?:vpn[0-9]+|public-vpn-[0-9]+)\.opengw\.net)\s*(?::\s*([0-9]{1,5}))?", text, re.I):
+        host = match.group(1).lower()
+        port = int(match.group(2) or 443)
+        if not 1 <= port <= 65535:
+            continue
+        meta = known.get(host, Relay(host, "", "ZZ", 10000, 0))
+        out.setdefault((host, port), Relay(host, meta.address, meta.country, meta.ping, meta.score, port))
+    return sorted(out.values(), key=lambda r: (r.country != "UA", r.country not in EUROPE,
+                                               r.port != 443, r.ping or 10001, -r.score, r.host))
+
+
+def _directory_get(path, *, timeout):
+    if path not in ("/api/iphone/", "/en/"):
+        raise ValueError("Unapproved directory path")
     conn = http.client.HTTPSConnection("www.vpngate.net", 443, timeout=timeout,
                                        context=ssl.create_default_context())
     try:
-        conn.request("GET", "/api/iphone/", headers={"Accept": "text/plain,text/csv", "Accept-Encoding": "identity"})
+        conn.request("GET", path, headers={"Accept": "*/*", "Accept-Encoding": "identity"})
         with conn.getresponse() as response:
             if response.status != 200 or response.getheader("Content-Encoding", "identity").lower() != "identity":
                 raise FreeVPNError("VPN directory unavailable")
-            relays = parse_directory(response.read(MAX_DIRECTORY_BYTES + 1))
-            if not relays:
-                raise FreeVPNError("VPN directory contains no supported relay")
-            return relays
+            data = response.read(MAX_DIRECTORY_BYTES + 1)
+            if len(data) > MAX_DIRECTORY_BYTES:
+                raise FreeVPNError("VPN directory too large")
+            return data
     except (OSError, http.client.HTTPException) as exc:
         raise FreeVPNError("VPN directory connection failed") from exc
     finally:
         conn.close()
+
+
+def discover(*, timeout=12.0) -> list[Relay]:
+    """Use official advertisement only, verified TLS, no proxy environment."""
+    try:
+        metadata = parse_directory(_directory_get("/api/iphone/", timeout=timeout))
+    except FreeVPNError:
+        metadata = []
+    try:
+        relays = parse_sstp_html(_directory_get("/en/", timeout=timeout), metadata)
+    except FreeVPNError:
+        relays = []
+    if relays:
+        return relays
+    if metadata:
+        return metadata
+    raise FreeVPNError("VPN directory contains no supported relay")
 
 
 @dataclass(frozen=True)
@@ -141,7 +194,7 @@ class WindowsSSTP:
     def connect(self, relay: Relay, *, timeout=45) -> Interface:
         if os.name != "nt":
             raise FreeVPNError("Native VPN requires Windows")
-        if not HOST.fullmatch(relay.host):
+        if not HOST.fullmatch(relay.host) or not 1 <= relay.port <= 65535:
             raise FreeVPNError("Relay hostname is not an official directory hostname")
         if not 1 <= timeout <= 90:
             raise ValueError("invalid connection timeout")
@@ -150,16 +203,18 @@ class WindowsSSTP:
                 raise FreeVPNError("Connection already owned")
             baseline = self._best_default()
             name = self._name
+            endpoint = relay.host if relay.port == 443 else f"{relay.host}:{relay.port}"
             # All interpolated values are generated hexadecimal or allowlisted DNS.
             # Never change machine certificates, firewall, drivers or user profiles.
             # Do not save even the volunteer directory's public credentials.
             self._owned = True
-            stage = "PROFILE"
+            stage = "PROFILE_CREATE"
             try:
-                self._ps(f"Add-VpnConnection -Name '{name}' -ServerAddress '{relay.host}' "
+                self._ps(f"Add-VpnConnection -Name '{name}' -ServerAddress '{endpoint}' "
                          "-TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 "
-                         "-SplitTunneling -Force | Out-Null; "
-                         f"Add-VpnConnectionRoute -ConnectionName '{name}' -DestinationPrefix '0.0.0.0/0' "
+                         "-SplitTunneling -Force | Out-Null")
+                stage = "PROFILE_ROUTE"
+                self._ps(f"Add-VpnConnectionRoute -ConnectionName '{name}' -DestinationPrefix '0.0.0.0/0' "
                          "-RouteMetric 9999 | Out-Null")
                 stage = "CONNECT"
                 self._run([_windows_exe("rasdial.exe"), name, "vpn", "vpn"], timeout)
@@ -172,9 +227,15 @@ class WindowsSSTP:
                     raise FreeVPNError("VPN unexpectedly changed the default route")
                 self.interface = Interface(index, source)
                 return self.interface
-            except Exception:
+            except Exception as exc:
+                detail = ""
+                if isinstance(exc, subprocess.CalledProcessError):
+                    # Native error ID only; do not log endpoint, profile or command.
+                    match = re.search(r"FullyQualifiedErrorId\s*:\s*([A-Za-z0-9_.:,-]+)", exc.stderr or "")
+                    if match:
+                        detail = " / " + match.group(1)[:120]
                 self.close()
-                raise FreeVPNError(f"Native VPN connection failed: {stage}") from None
+                raise FreeVPNError(f"Native VPN connection failed: {stage}{detail}") from None
 
     def close(self):
         with self._lock:
