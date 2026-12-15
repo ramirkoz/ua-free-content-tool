@@ -144,7 +144,7 @@ jobs:
 
           Push-Location $root
           try {
-            & $console -I -c "import content_agent.main; import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update_idletasks(); root.destroy(); print('SIGNED_RUNTIME_IMPORT_AND_TK_OK')"
+            & $console -I -c "import content_agent.main; import urllib3; from content_agent.https_gateway import fetch_via_gateway; assert urllib3.__version__ == '2.8.1'; import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update_idletasks(); root.destroy(); print('SIGNED_RUNTIME_IMPORT_AND_TK_OK')"
             if ($LASTEXITCODE -ne 0) { throw "Isolated signed runtime validation failed: $LASTEXITCODE" }
           } finally {
             Pop-Location
