@@ -106,3 +106,50 @@ def test_capability_gate_never_sends_paid_completion(kind, timeout):
         c.fetch(URL, method="POST", max_redirects=0, timeout=timeout, body=b"payload")
     assert len(calls) == 1
     assert calls[0][0] == a.MODELS_URL and not calls[0][1]
+
+
+@pytest.mark.parametrize("direct_key_state,secure_key_state,expect", [
+    ("network", 200, "secure"),
+    (403, 200, "blocked"),
+    (429, 200, "blocked"),
+    (200, 200, "direct"),
+    ("network", 403, "blocked"),
+])
+def test_qualified_completion_requires_direct_and_secure_key_checks(
+        monkeypatch, direct_key_state, secure_key_state, expect):
+    p = import_module("content_agent" + ".transport_profile")
+    monkeypatch.setattr(p.time, "time", lambda: 1000.0)
+    profile = p.parse_profile({"Schema": 2, "Enabled": 1, "Port": 40000,
+        "Transport": "EXTERNAL_QUALIFIED", "MaxRequestSeconds": 120,
+        "QualifiedUntilUtc": 2000})
+    calls = []
+    class KeyReply(Reply):
+        def json(self):
+            return {"data": {"label": "private"}}
+    def raw(url, **kw):
+        secure = kw.get("openrouter_local_proxy", False)
+        calls.append((url, secure, kw.get("body")))
+        if url == a.MODELS_URL:
+            if not secure:
+                raise ConnectError()
+            return Reply()
+        if url.endswith("/key"):
+            status = secure_key_state if secure else direct_key_state
+            if status == "network":
+                raise ConnectError()
+            return KeyReply(status)
+        return Reply()
+    c = a.AdaptiveTransport(raw, ConnectError, Unavailable,
+        approved=lambda: True, profile=lambda: profile)
+    def run():
+        return c.fetch(URL, method="POST", max_redirects=0, timeout=120,
+                       body=b"paid", headers={"Authorization": "Bearer fake"})
+    if expect == "blocked":
+        with pytest.raises(Unavailable):
+            run()
+        assert not any(x[2] == b"paid" for x in calls)
+        if direct_key_state in (403,429):
+            assert not any(x[0].endswith("/key") and x[1] for x in calls)
+    else:
+        run()
+        assert [x for x in calls if x[2] == b"paid"] == [(URL, expect == "secure", b"paid")]
