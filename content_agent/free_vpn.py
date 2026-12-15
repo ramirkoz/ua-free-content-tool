@@ -213,9 +213,6 @@ class WindowsSSTP:
                 self._ps(f"Add-VpnConnection -Name '{name}' -ServerAddress '{endpoint}' "
                          "-TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 "
                          "-SplitTunneling -Force | Out-Null")
-                stage = "PROFILE_ROUTE"
-                self._ps(f"Add-VpnConnectionRoute -ConnectionName '{name}' -DestinationPrefix '0.0.0.0/0' "
-                         "-RouteMetric 9999 | Out-Null")
                 stage = "CONNECT"
                 self._run([_windows_exe("rasdial.exe"), name, "vpn", "vpn"], timeout)
                 stage = "INTERFACE"
@@ -224,6 +221,15 @@ class WindowsSSTP:
                 index, source = int(data["InterfaceIndex"]), str(ipaddress.IPv4Address(data["IPAddress"]))
                 stage = "ROUTE_GUARD"
                 if index <= 0 or index == baseline or self._best_default() != baseline:
+                    raise FreeVPNError("Unexpected initial VPN default route")
+                stage = "INTERFACE_ROUTE"
+                # The VPN profile API rejects a split-tunnel default route on
+                # some builds. Add an active, high-metric route only on the
+                # connected VPN interface; disconnect removes that interface.
+                self._ps(f"New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {index} "
+                         "-NextHop '0.0.0.0' -RouteMetric 9999 -PolicyStore ActiveStore | Out-Null")
+                stage = "ROUTE_GUARD"
+                if self._best_default() != baseline:
                     raise FreeVPNError("VPN unexpectedly changed the default route")
                 self.interface = Interface(index, source)
                 return self.interface
@@ -231,7 +237,7 @@ class WindowsSSTP:
                 detail = ""
                 if isinstance(exc, subprocess.CalledProcessError):
                     # Native error ID only; do not log endpoint, profile or command.
-                    match = re.search(r"FullyQualifiedErrorId\s*:\s*([A-Za-z0-9_.:,-]+)", exc.stderr or "")
+                    match = re.search(r"FullyQualifiedErrorId\s*:\s*([A-Za-z0-9_.:, -]+)", exc.stderr or "")
                     if match:
                         detail = " / " + match.group(1)[:120]
                 self.close()
