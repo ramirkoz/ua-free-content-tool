@@ -46,3 +46,9 @@ with sanitized diagnostics rather than circumvent authorization. No live
 settings or user Data changed in phase 1. Base: Content Tool RC69 main
 a5f2d6bf40109f7793a0fa22c75cac3e52ae810d; Autopilot candidate PR #370
 bf4cefa2ff0aa1c3ba11be292e2615f13494ae5a (existing CI failures must be resolved).
+
+## Phase 2A — route adapter, 15 December 2026
+- Exact official OpenRouter HTTPS endpoints only; preflight is an anonymous bounded GET /models, no content or credential. Explicit provisioned local-proxy authorization (UA_FREE_APPROVED_LOCAL_PROXY=1), never implied by HTTP denial. Actual request sent once, no route replay. No global VPN mutation. Direct legacy path remains unchanged without provisioned authorization; RC69 explicit launcher retained.
+- Typed pre-connect reachability errors only, excluding TLS/protocol/ambiguous send. Local proxy remains external and must already be installed, authorized, and available. This phase does NOT start/stop WARP, install it or verify Windows service ownership. No automatic provisioning yet. Only OpenRouter integrated; other providers unchanged.
+- Autopilot V2 provider API uses a dedicated one-request adaptive branch when authorized; catalog uses the same network adapter. CI push trigger for feature branch added to existing source/Windows gate; full suite not weakened. Existing PR #370 failures are inherited and remain a release blocker.
+- Shared policy and route adapter vendored identically; full host lifecycle, consent, signed provisioning, dual-process lease, network-change integration, health/queue integration, UI, Windows native acceptance remain gated. No live Data, key, provider settings, budgets or publication changes; no version bump.

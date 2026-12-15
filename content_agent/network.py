@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import http.client
+from functools import wraps
 import ipaddress
 import json
 import queue
@@ -66,10 +68,26 @@ def _is_public_ip(value: str) -> bool:
     return ipaddress.ip_address(value).is_global
 
 
+class RouteConnectivityError(NetworkError):
+    """Confirmed pre-request reachability failure, never a TLS/HTTP refusal."""
+
+
+def _reachability_error(exc: BaseException) -> bool:
+    return isinstance(exc, (TimeoutError, ConnectionRefusedError)) or (
+        isinstance(exc, OSError) and not isinstance(exc, ssl.SSLError)
+        and getattr(exc, "errno", None) in {
+            errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT,
+            errno.ECONNREFUSED, 10051, 10060, 10061, 10065,
+        }
+    )
+
+
 def resolve_public(host: str, port: int) -> list[str]:
     try:
         rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
+        if exc.errno == getattr(socket, "EAI_AGAIN", -3):
+            raise RouteConnectivityError(f"Temporary DNS failure for {host}.") from exc
         raise NetworkError(f"DNS resolution failed for {host}.") from exc
     addresses: list[str] = []
     for row in rows:
@@ -179,7 +197,7 @@ def _resolve_with_timeout(
     if not request.done.wait(dns_timeout):
         with _DNS_STATS_LOCK:
             _DNS_TIMEOUTS += 1
-        raise NetworkError(f"DNS resolution timed out for {host} after {dns_timeout:.0f} seconds.")
+        raise RouteConnectivityError(f"DNS resolution timed out for {host} after {dns_timeout:.0f} seconds.")
     if request.error is not None:
         error = request.error
         if isinstance(error, NetworkError):
@@ -218,7 +236,7 @@ def _content_type(headers: dict[str, str]) -> str:
     return headers.get("content-type", "").split(";", 1)[0].strip().lower()
 
 
-def fetch_url(
+def _fetch_url_raw(
     url: str,
     *,
     method: str = "GET",
@@ -296,6 +314,8 @@ def fetch_url(
             _network_stat("active_connections")
             break
         if connection is None:
+            if not openrouter_local_proxy and connect_errors and all(_reachability_error(exc) for exc in connect_errors):
+                raise RouteConnectivityError(f"No reachable address for {host}.") from connect_errors[-1]
             if openrouter_local_proxy:
                 raise NetworkError("OpenRouter local proxy unavailable at 127.0.0.1:40000; no direct fallback.") from None
             raise NetworkError(
@@ -347,3 +367,21 @@ def fetch_url(
                 _network_stat("connections_closed")
                 _network_stat("active_connections", -1)
     raise NetworkError("Unreachable redirect state.")
+
+
+from .adaptive_transport import AdaptiveTransport
+
+_adaptive_transport = AdaptiveTransport(lambda url, **kwargs: _fetch_url_raw(url, **kwargs), RouteConnectivityError, NetworkError)
+
+
+@wraps(_fetch_url_raw)
+def fetch_url(url: str, **kwargs) -> HttpResponse:
+    return _adaptive_transport.fetch(url, **kwargs)
+
+
+def adaptive_network_status() -> dict:
+    return _adaptive_transport.snapshot()
+
+
+def invalidate_adaptive_network() -> None:
+    _adaptive_transport.invalidate()
