@@ -60,18 +60,20 @@ def parse_directory(raw: bytes) -> list[Relay]:
     for row in rows:
         try:
             host = row["HostName"].strip().lower()
+            if re.fullmatch(r"(?:vpn[0-9]+|public-vpn-[0-9]+)", host):
+                host += ".opengw.net"
             addr = ipaddress.ip_address(row["IP"])
             country = row["CountryShort"].strip().upper()
             ping = int(row["Ping"])
             score = int(row["Score"])
             if (not HOST.fullmatch(host) or addr.version != 4 or not addr.is_global
-                    or not re.fullmatch(r"[A-Z]{2}", country) or not 0 < ping <= 10000
+                    or not re.fullmatch(r"[A-Z]{2}", country) or not 0 <= ping <= 10000
                     or not 0 <= score <= 10**12):
                 continue
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         result.setdefault(host, Relay(host, str(addr), country, ping, score))
-    return sorted(result.values(), key=lambda r: (r.country != "UA", r.country not in EUROPE, r.ping, -r.score, r.host))
+    return sorted(result.values(), key=lambda r: (r.country != "UA", r.country not in EUROPE, r.ping or 10001, -r.score, r.host))
 
 
 def discover(*, timeout=12.0) -> list[Relay]:
