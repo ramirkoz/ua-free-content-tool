@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from .adaptive_network import AdaptiveNetworkCore, Outcome, Route
 from .transport_profile import machine_profile, transport_snapshot
 from .network_selftest import check_key
+from .https_gateway import fetch_via_gateway, GatewayError
 
 APPROVAL_ENV = "UA_FREE_APPROVED_LOCAL_PROXY"
 SERVICE = "openrouter"
@@ -37,23 +38,47 @@ def eligible(url: str, redirects: int) -> bool:
 
 class AdaptiveTransport:
     def __init__(self, fetch, connectivity_error, unavailable_error,
-                 *, approved=approved_local_proxy, clock=None, lifecycle=None, profile=None):
+                 *, approved=approved_local_proxy, clock=None, lifecycle=None, profile=None,
+                 gateway_fetch=fetch_via_gateway):
         self._fetch = fetch
         self._connectivity_error = connectivity_error
         self._unavailable_error = unavailable_error
         self._approved = approved
         self._lifecycle = lifecycle
         self._profile = profile
+        self._gateway_fetch = gateway_fetch
         kwargs = {} if clock is None else {"clock": clock}
         self._core = AdaptiveNetworkCore(self._probe, lambda _: self._approved(), **kwargs)
         self._direct_only = AdaptiveNetworkCore(self._probe, lambda _: False, **kwargs)
 
+    def _secure_ready(self, profile):
+        if profile is not None and profile.kind == "HTTPS_GATEWAY":
+            return profile.approved
+        return self._lifecycle is None or self._lifecycle.ensure_ready().ready
+
+    def _secure(self, profile, url, **kwargs):
+        if profile is not None and profile.kind == "HTTPS_GATEWAY":
+            if self._profile() != profile:
+                raise self._unavailable_error("Gateway profile changed")
+            kwargs.pop("openrouter_local_proxy", None)
+            try:
+                return self._gateway_fetch(profile, url, **kwargs)
+            except GatewayError as exc:
+                error = self._unavailable_error("Approved HTTPS gateway request failed")
+                error.request_sent = exc.request_sent
+                raise error from None
+        if self._profile is not None and self._profile() != profile:
+            raise self._unavailable_error("Local transport profile changed")
+        kwargs["openrouter_local_proxy"] = True
+        return self._fetch(url, **kwargs)
+
     def _probe(self, service, route):
-        if route == Route.SECURE and self._lifecycle is not None:
-            if not self._lifecycle.ensure_ready().ready:
-                return Outcome.NETWORK
+        profile = self._profile() if self._profile is not None else None
         try:
-            response = self._fetch(
+            if route == Route.SECURE and not self._secure_ready(profile):
+                return Outcome.NETWORK
+            fetch = self._fetch if route == Route.DIRECT else lambda url, **kw: self._secure(profile, url, **kw)
+            response = fetch(
                 MODELS_URL, method="GET", headers={"Accept": "application/json"},
                 timeout=8, max_bytes=12 * 1024 * 1024,
                 max_redirects=0, allow_http_errors=True,
@@ -84,8 +109,8 @@ class AdaptiveTransport:
         if (kwargs.get("openrouter_local_proxy") or not self._approved()
                 or not eligible(url, kwargs.get("max_redirects", 4))):
             return self._fetch(url, **kwargs)
-        if self._profile is not None:
-            profile = self._profile()
+        profile = self._profile() if self._profile is not None else None
+        if profile is not None:
             if not profile.supports(
                     is_completion=urlsplit(url).path == "/api/v1/chat/completions",
                     timeout=float(kwargs.get("timeout", 30))):
@@ -96,12 +121,12 @@ class AdaptiveTransport:
                 return self._fetch(url, **kwargs)
         decision = self._core.decide(SERVICE)
         if decision.route == Route.SECURE and self._approved():
-            if self._lifecycle is not None and not self._lifecycle.ensure_ready().ready:
+            if not self._secure_ready(profile):
                 self._core.invalidate(SERVICE)
                 raise self._unavailable_error("Authorized local transport no longer ready")
-            if self._profile is not None and not self._profile().supports(
+            if self._profile is not None and (self._profile() != profile or not profile.supports(
                     is_completion=urlsplit(url).path == "/api/v1/chat/completions",
-                    timeout=float(kwargs.get("timeout", 30))):
+                    timeout=float(kwargs.get("timeout", 30)))):
                 raise self._unavailable_error("Authorized transport capability changed")
             # Qualification is not authorization to evade a provider refusal.
             # Recheck the actual credential on the direct path before routing
@@ -120,15 +145,14 @@ class AdaptiveTransport:
                 if direct_auth.state != "NETWORK_UNREACHABLE":
                     raise self._unavailable_error("OpenRouter direct authorization not confirmed; no route change")
                 def secure_fetch(target, **options):
-                    options["openrouter_local_proxy"] = True
-                    return self._fetch(target, **options)
+                    return self._secure(profile, target, **options)
                 secure_auth = check_key(secure_fetch, key, self._connectivity_error)
                 if secure_auth.state != "AUTHENTICATED":
                     raise self._unavailable_error("OpenRouter approved route authorization not confirmed")
-                if not self._approved() or not self._profile().supports(
+                if not self._approved() or self._profile() != profile or not profile.supports(
                         is_completion=True, timeout=float(kwargs.get("timeout", 30))):
                     raise self._unavailable_error("Authorized transport capability changed")
-            kwargs["openrouter_local_proxy"] = True
+            return self._secure(profile, url, **kwargs)
         elif decision.direct == Outcome.NETWORK:
             # No proven route. Do not send the application request.
             raise self._unavailable_error("OpenRouter: no verified authorized route")

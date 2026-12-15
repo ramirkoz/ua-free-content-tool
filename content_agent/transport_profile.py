@@ -7,7 +7,8 @@ an open port. Managed WARP is limited to metadata. Qualified external transport 
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from .https_gateway import valid_gateway_url, valid_credential_path
 import os
 import time
 
@@ -23,10 +24,13 @@ class TransportProfile:
     source: str = "default"
     reason: str = "NOT_PROVISIONED"
     qualified_until: int = 0
+    gateway_url: str = field(default='', repr=False)
+    gateway_cert: str = field(default='', repr=False)
+    gateway_key: str = field(default='', repr=False)
 
     @property
     def approved(self) -> bool:
-        return self.kind in {"WARP_LOCAL", "EXTERNAL_LOCAL", "EXTERNAL_QUALIFIED"}
+        return self.kind in {"WARP_LOCAL", "EXTERNAL_LOCAL", "EXTERNAL_QUALIFIED", "HTTPS_GATEWAY"}
 
     @property
     def managed(self) -> bool:
@@ -35,17 +39,31 @@ class TransportProfile:
     def supports(self, *, is_completion: bool, timeout: float) -> bool:
         if not self.approved or not 0 < timeout <= self.max_request_seconds:
             return False
-        if self.kind == "EXTERNAL_QUALIFIED":
+        if self.kind in ("EXTERNAL_QUALIFIED", "HTTPS_GATEWAY"):
             return time.time() < self.qualified_until
         return not is_completion
 
 
 def parse_profile(values: dict) -> TransportProfile:
-    if (type(values.get("Schema")) is not int or values["Schema"] not in (1, 2)
+    if (type(values.get("Schema")) is not int or values["Schema"] not in (1, 2, 3)
             or type(values.get("Enabled")) is not int or values["Enabled"] != 1
-            or type(values.get("Port")) is not int or values["Port"] != 40000):
+            or type(values.get("Port")) is not int):
         return TransportProfile(source="machine", reason="PROFILE_INVALID_OR_DISABLED")
     kind = values.get("Transport")
+    if values["Port"] != (443 if kind == "HTTPS_GATEWAY" else 40000):
+        return TransportProfile(source="machine", reason="PROFILE_PORT_INVALID")
+    if kind == "HTTPS_GATEWAY":
+        duration, until = values.get("MaxRequestSeconds"), values.get("QualifiedUntilUtc")
+        now = time.time()
+        endpoint = values.get("GatewayUrl")
+        cert, key = values.get("GatewayClientCertificate"), values.get("GatewayClientKey")
+        if (values["Schema"] != 3 or type(duration) is not int or not 30 <= duration <= 600
+                or type(until) is not int or not now < until <= now + 30 * 86400
+                or not valid_gateway_url(endpoint) or not valid_credential_path(cert)
+                or not valid_credential_path(key) or cert == key):
+            return TransportProfile(source="machine", reason="GATEWAY_NOT_QUALIFIED")
+        return TransportProfile(kind, duration, "machine", "ADMIN_QUALIFIED", until,
+                                endpoint, cert, key)
     if kind == "EXTERNAL_QUALIFIED":
         duration = values.get("MaxRequestSeconds")
         until = values.get("QualifiedUntilUtc")
@@ -57,7 +75,7 @@ def parse_profile(values: dict) -> TransportProfile:
                 or not now < until <= now + 30 * 86400):
             return TransportProfile(source="machine", reason="QUALIFICATION_INVALID_OR_EXPIRED")
         return TransportProfile(kind, duration, "machine", "ADMIN_QUALIFIED", until)
-    if kind not in ("WARP_LOCAL", "EXTERNAL_LOCAL"):
+    if values["Schema"] != 1 or kind not in ("WARP_LOCAL", "EXTERNAL_LOCAL"):
         return TransportProfile(source="machine", reason="PROFILE_TRANSPORT_UNSUPPORTED")
     return TransportProfile(kind, 10, "machine", "METADATA_ONLY")
 
@@ -79,11 +97,20 @@ def _read_machine_values():
                     values[name] = value
                 except OSError:
                     return {}
-            if values["Transport"] == "EXTERNAL_QUALIFIED":
+            if values["Transport"] in ("EXTERNAL_QUALIFIED", "HTTPS_GATEWAY"):
                 for name in ("MaxRequestSeconds", "QualifiedUntilUtc"):
                     try:
                         value, kind = winreg.QueryValueEx(key, name)
                         if kind != winreg.REG_DWORD:
+                            return {}
+                        values[name] = value
+                    except OSError:
+                        return {}
+            if values["Transport"] == "HTTPS_GATEWAY":
+                for name in ("GatewayUrl", "GatewayClientCertificate", "GatewayClientKey"):
+                    try:
+                        value, kind = winreg.QueryValueEx(key, name)
+                        if kind != winreg.REG_SZ:
                             return {}
                         values[name] = value
                     except OSError:
@@ -112,5 +139,5 @@ def transport_snapshot() -> dict:
     return {"kind": p.kind, "source": p.source, "reason": p.reason,
             "max_request_seconds": p.max_request_seconds,
             "paid_completion_qualified": p.supports(is_completion=True, timeout=30),
-            "qualification_source": "administrator" if p.kind == "EXTERNAL_QUALIFIED" else "none",
+            "qualification_source": "administrator" if p.kind in ("EXTERNAL_QUALIFIED", "HTTPS_GATEWAY") else "none",
             "qualified_until_utc": p.qualified_until or None}

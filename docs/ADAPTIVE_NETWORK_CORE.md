@@ -105,3 +105,29 @@ bf4cefa2ff0aa1c3ba11be292e2615f13494ae5a (existing CI failures must be resolved)
   production change. Remaining genuine dependency: authorized working
   long-request egress transport, Windows installation/ownership and live
   route qualification; explicit OpenRouter 403 requires provider resolution.
+
+## Embedded HTTPS gateway — implementation checkpoint 15 Dec 2026
+Owner clarified one Windows PC is sufficient for live acceptance; universal
+packages, no separate VPN client, no per-product network settings. Diagnostic
+report 2026-12-15T17:30:11Z confirmed public /models HTTP 403 (259 ms), no
+discovered WARP CLI/local proxy/profile. Geographic IP misclassification is
+the owner's plausible explanation, not a verified provider determination.
+
+Add native HTTPS CONNECT client (urllib3 2.8.1), separate validated TLS contexts
+for gateway and official API, client mTLS only to gateway; no TLS termination
+of OpenRouter payload at gateway, no OS VPN/service, no redirect/retry, no
+arbitrary hosts. Machine schema 3 HTTPS_GATEWAY (Port 443) requires explicit
+admin approval, named HTTPS gateway URL, distinct PEM client cert/key paths,
+capability 30–600 s and expiry <=30 days. Provisioned cert/key stay outside
+source, Data and packages, with appropriate ACLs. This is a deployment
+contract, not proof a gateway is available or provider-authorized. Both
+products keep independent embedded clients; no local transport is needed
+for this profile. Existing WARP mode retained as legacy compatibility.
+Only previously admitted connectivity failures can choose approved transport;
+a returned HTTP 403 stays denied. Obtain provider confirmation/correction of
+mistaken region before treating a regional refusal as authorized access.
+No endpoint, certificates, server, installer, provider approval or live
+gateway qualification supplied; no automatic switch on explicit refusal.
+Do not deploy or promote before actual authorized gateway and CI acceptance.
+Reference: https://urllib3.readthedocs.io/en/stable/advanced-usage.html
+Security: https://github.com/urllib3/urllib3/security/advisories/GHSA-8988-9cw3-xx77
