@@ -1,0 +1,263 @@
+name: Native Windows candidate (no publication)
+
+on:
+  push:
+    branches: [feat/adaptive-network-core-phase1]
+    paths:
+      - '.github/workflows/network-candidate.yml'
+      - 'VERSION.txt'
+      - 'PUBLIC_VERSION.txt'
+      - 'V2_VERSION.txt'
+      - 'requirements.txt'
+      - 'content_agent/**'
+      - 'telegram_autopilot/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      DISPATCH_VERSION: ''
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Validate release metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "$env:DISPATCH_VERSION".Trim()
+          $publicVersion = (Get-Content PUBLIC_VERSION.txt -Raw).Trim()
+          if (-not $version) { $version = $publicVersion }
+          $internalVersion = (Get-Content VERSION.txt -Raw).Trim()
+          $notes = "RELEASE_NOTES_v$version.md"
+          if ($publicVersion -ne $version) {
+            throw "PUBLIC_VERSION.txt contains $publicVersion, requested release is $version"
+          }
+          if ($internalVersion -ne $version) {
+            throw "VERSION.txt contains $internalVersion, requested release is $version"
+          }
+          if (-not (Test-Path $notes)) {
+            throw "Release notes not found: $notes"
+          }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install test dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-test.txt
+          if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed: $LASTEXITCODE" }
+
+      - name: Validate source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m compileall -q .
+          if ($LASTEXITCODE -ne 0) { throw "Python compilation failed: $LASTEXITCODE" }
+          python -m pytest -q
+          if ($LASTEXITCODE -ne 0) { throw "Automated tests failed: $LASTEXITCODE" }
+          python tools/check_entrypoint_imports.py
+          if ($LASTEXITCODE -ne 0) { throw "Entrypoint validation failed: $LASTEXITCODE" }
+          python -c "import content_agent.main"
+          if ($LASTEXITCODE -ne 0) { throw "Application import failed: $LASTEXITCODE" }
+
+      - name: Refresh repository manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          from pathlib import Path
+          import hashlib
+
+          root = Path.cwd()
+          lines = []
+          for path in sorted(root.rglob("*")):
+              if not path.is_file() or ".git" in path.parts:
+                  continue
+              relative = path.relative_to(root).as_posix()
+              if relative == "FILE_MANIFEST.sha256":
+                  continue
+              lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {relative}")
+
+          (root / "FILE_MANIFEST.sha256").write_text(
+              "\n".join(lines) + "\n",
+              encoding="ascii",
+              newline="\n",
+          )
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed: $LASTEXITCODE" }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add FILE_MANIFEST.sha256
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Refresh repository manifest for v$env:RELEASE_VERSION"
+            if ($LASTEXITCODE -ne 0) { throw "Manifest commit failed: $LASTEXITCODE" }
+            Write-Host "Candidate manifest committed locally only; no remote publication."
+          } else {
+            Write-Host "Manifest is already current."
+          }
+
+      - name: Build signed portable runtime
+        shell: cmd
+        run: Build_Portable_Windows.bat
+
+      - name: Validate signed launcher and portable startup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          $exe = (Resolve-Path (Join-Path $root "UA_FREE_Content_Tool.exe")).Path
+          $console = (Resolve-Path (Join-Path $root "_runtime_console.exe")).Path
+
+          $signature = Get-AuthenticodeSignature $exe
+          if ($signature.Status -ne "Valid") {
+            throw "Launcher signature is not valid: $($signature.Status)"
+          }
+          if ($signature.SignerCertificate.Subject -notmatch "Python Software Foundation") {
+            throw "Unexpected launcher signer: $($signature.SignerCertificate.Subject)"
+          }
+
+          Push-Location $root
+          try {
+            & $console -I -c "import content_agent.main; import urllib3; from content_agent.https_gateway import fetch_via_gateway; assert urllib3.__version__ == '2.8.1'; import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update_idletasks(); root.destroy(); print('SIGNED_RUNTIME_IMPORT_AND_TK_OK')"
+            if ($LASTEXITCODE -ne 0) { throw "Isolated signed runtime validation failed: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+          # First-run UI intentionally waits for a human import/fresh decision.
+          # For this disposable CI Data only, explicitly choose a clean start
+          # before the exe smoke test instead of hanging on a welcome dialog.
+          & $console -I -c "from content_agent.clean_import import mark_first_run_choice; mark_first_run_choice('fresh')"
+          if ($LASTEXITCODE -ne 0) { throw "Disposable first-run choice setup failed" }
+
+          $process = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
+          $dbPath = Join-Path $root "Data\content_agent.sqlite3"
+          $deadline = (Get-Date).AddSeconds(45)
+          try {
+            do {
+              Start-Sleep -Milliseconds 500
+              $process.Refresh()
+              if ($process.HasExited) {
+                throw "Portable application exited during startup smoke test: $($process.ExitCode)"
+              }
+              if (Test-Path $dbPath) { break }
+            } while ((Get-Date) -lt $deadline)
+            if (-not (Test-Path $dbPath)) {
+              throw "Portable did not initialize its disposable CI database after first-run choice"
+            }
+          } finally {
+            $process.Refresh()
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+          }
+
+          Remove-Item $console -Force
+          Remove-Item (Join-Path $root "_runtime_console._pth") -Force
+          Remove-Item (Join-Path $root "Data\*") -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Update Defender and scan extracted runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          $scanner = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $scanner) { throw "Microsoft Defender command-line scanner is unavailable" }
+          & $scanner.FullName -SignatureUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Defender signature update failed: $LASTEXITCODE" }
+          & $scanner.FullName -Scan -ScanType 3 -File $root -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender detected or could not scan the extracted runtime: $LASTEXITCODE" }
+
+      - name: Prepare and validate release assets
+        id: assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $releaseRoot = "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool"
+          $portableZip = "UA_FREE_Content_Tool_v${version}_Windows_Portable.zip"
+          $sourceZip = "UA_FREE_Content_Tool_v${version}_Source.zip"
+          $checksums = "SHA256SUMS.txt"
+
+          Compress-Archive -Path "$releaseRoot\*" -DestinationPath $portableZip -CompressionLevel Optimal
+          git archive --format=zip --output=$sourceZip HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Source archive creation failed: $LASTEXITCODE" }
+
+          @'
+          import pathlib, zipfile, sys
+          archive = pathlib.Path(sys.argv[1])
+          version = sys.argv[2]
+          allowed_executables = {
+              "UA_FREE_Content_Tool.exe",
+              "Lib/site-packages/pip/_vendor/distlib/t32.exe",
+              "Lib/site-packages/pip/_vendor/distlib/t64-arm.exe",
+              "Lib/site-packages/pip/_vendor/distlib/t64.exe",
+              "Lib/site-packages/pip/_vendor/distlib/w32.exe",
+              "Lib/site-packages/pip/_vendor/distlib/w64-arm.exe",
+              "Lib/site-packages/pip/_vendor/distlib/w64.exe",
+          }
+          with zipfile.ZipFile(archive) as z:
+              names = z.namelist()
+              assert z.testzip() is None, "CRC validation failed"
+              assert len(names) == len(set(names)), "duplicate ZIP paths"
+              assert not any("\\" in name for name in names), "backslash ZIP path"
+              assert not any(name.startswith(("/", "\\")) or "../" in name.replace("\\", "/") for name in names), "unsafe ZIP path"
+              exes = {name for name in names if name.casefold().endswith(".exe")}
+              assert exes == allowed_executables, f"unexpected executables: {sorted(exes)}"
+              assert not any("_runtime_console" in name.casefold() for name in names), "diagnostic runtime shipped"
+              assert not any(name.casefold().endswith((".sqlite3", ".db", ".log", ".env", ".wal", ".shm")) for name in names), "runtime data shipped"
+              assert z.read("PUBLIC_VERSION.txt").decode("utf-8").strip() == version
+              assert z.read("VERSION.txt").decode("utf-8").strip() == version
+              assert "START_OpenRouter_WARP.cmd" in names, "OpenRouter proxy launcher missing"
+              assert b"UA_FREE_OPENROUTER_WARP=1" in z.read("START_OpenRouter_WARP.cmd"), "invalid proxy launcher"
+          print("RELEASE_ZIP_VALIDATION_OK")
+          '@ | Set-Content validate_release_zip.py -Encoding utf8
+          python validate_release_zip.py $portableZip $version
+          if ($LASTEXITCODE -ne 0) { throw "Release ZIP validation failed: $LASTEXITCODE" }
+          Remove-Item validate_release_zip.py
+
+          $scanner = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          & $scanner.FullName -Scan -ScanType 3 -File (Resolve-Path $portableZip).Path -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender detected or could not scan the release ZIP: $LASTEXITCODE" }
+
+          $portableHash = (Get-FileHash $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sourceHash = (Get-FileHash $sourceZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$portableHash  $portableZip",
+            "$sourceHash  $sourceZip"
+          ) | Set-Content -Path $checksums -Encoding ascii
+
+          "portable_zip=$portableZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source_zip=$sourceZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "checksums=$checksums" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Archive exact release assets for synchronization
+        uses: actions/upload-artifact@v4
+        with:
+          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_UNQUALIFIED_NETWORK_CANDIDATE_ASSETS
+          path: |
+            ${{ steps.assets.outputs.portable_zip }}
+            ${{ steps.assets.outputs.source_zip }}
+            ${{ steps.assets.outputs.checksums }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
