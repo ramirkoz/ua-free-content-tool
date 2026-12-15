@@ -1,8 +1,8 @@
-name: Native Windows candidate (no publication)
+name: Native Windows RC71 free VPN candidate (no publication)
 
 on:
   push:
-    branches: [feat/adaptive-network-core-phase1]
+    branches: [feat/embedded-free-network]
     paths:
       - '.github/workflows/network-candidate.yml'
       - 'VERSION.txt'
@@ -75,6 +75,35 @@ jobs:
           python -c "import content_agent.main"
           if ($LASTEXITCODE -ne 0) { throw "Application import failed: $LASTEXITCODE" }
 
+      - name: Verify owned VPN guardian on Windows
+        shell: pwsh
+        run: |
+          @'
+          import os, subprocess, sys, time, uuid
+          from content_agent import free_vpn
+          name = "UA_FREE_TEMP_" + uuid.uuid4().hex
+          child = f"""
+          import os
+          from content_agent import free_vpn
+          guardian=free_vpn._start_guardian({name!r},free_vpn._best_default_index())
+          free_vpn._ps("Add-VpnConnection -Name '{name}' -ServerAddress 'example.invalid' -TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 -SplitTunneling -Force | Out-Null")
+          print("PROFILE_CREATED",flush=True)
+          os._exit(0)
+          """
+          child = "\n".join(line.strip() for line in child.splitlines())
+          result=subprocess.run([sys.executable,"-c",child],capture_output=True,text=True,timeout=45)
+          assert result.returncode==0 and "PROFILE_CREATED" in result.stdout, result.stderr
+          for _ in range(15):
+              count=free_vpn._ps(f"@(Get-VpnConnection | Where-Object {{$_.Name -eq '{name}'}}).Count").strip()
+              if count=="0":
+                  print("NATIVE_GUARDIAN_PARENT_DEATH_OK")
+                  break
+              time.sleep(1)
+          else:
+              raise AssertionError("Owned profile remained after worker exit")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Native VPN guardian test failed" }
+
       - name: Refresh repository manifest
         shell: pwsh
         run: |
@@ -116,6 +145,41 @@ jobs:
       - name: Build signed portable runtime
         shell: cmd
         run: Build_Portable_Windows.bat
+
+      - name: Enable and qualify embedded native VPN in exact Portable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          $console = (Resolve-Path (Join-Path $root "_runtime_console.exe")).Path
+          New-Item -ItemType File -Path (Join-Path $root "FREE_VPN_QUALIFIED") | Out-Null
+          Copy-Item "RELEASE_NOTES_v$version.md" $root
+          Push-Location $root
+          try {
+            @'
+          from content_agent import free_vpn
+          from content_agent.network import fetch_url, adaptive_network_status, invalidate_adaptive_network
+          from content_agent.free_vpn_transport import release_enabled
+          before=free_vpn._best_default_index()
+          assert release_enabled(), "Native VPN not enabled in packaged runtime"
+          try:
+              response=fetch_url("https://openrouter.ai/api/v1/models", headers={"Accept":"application/json"}, max_redirects=0, allow_http_errors=True, max_bytes=12*1024*1024, timeout=45)
+              state=adaptive_network_status()["native_free_vpn"]["state"]
+              print("PACKAGED_NATIVE_ROUTE",state,"HTTP",response.status,flush=True)
+              assert state=="VPN_READY", "Direct fallback was used, not a qualified VPN"
+              assert response.status==200 and isinstance(response.json().get("data"),list) and response.json()["data"], "Public OpenRouter API not available"
+              assert free_vpn._best_default_index()==before
+          finally:
+              invalidate_adaptive_network()
+          assert free_vpn._best_default_index()==before
+          assert free_vpn._ps("@(Get-VpnConnection | Where-Object {$_.Name -like 'UA_FREE_TEMP_*'}).Count").strip()=="0"
+          print("PACKAGED_NATIVE_VPN_OPENROUTER_PUBLIC_OK")
+          '@ | & $console -I -
+            if ($LASTEXITCODE -ne 0) { throw "Packaged native VPN qualification failed" }
+          } finally {
+            Pop-Location
+          }
 
       - name: Validate signed launcher and portable startup
         shell: pwsh
@@ -226,6 +290,8 @@ jobs:
               assert not any(name.casefold().endswith((".sqlite3", ".db", ".log", ".env", ".wal", ".shm")) for name in names), "runtime data shipped"
               assert z.read("PUBLIC_VERSION.txt").decode("utf-8").strip() == version
               assert z.read("VERSION.txt").decode("utf-8").strip() == version
+              assert "FREE_VPN_QUALIFIED" in names, "native VPN release activation marker missing"
+              assert "content_agent/free_vpn.py" in names and "content_agent/free_vpn_transport.py" in names
               assert "START_OpenRouter_WARP.cmd" in names, "OpenRouter proxy launcher missing"
               assert b"UA_FREE_OPENROUTER_WARP=1" in z.read("START_OpenRouter_WARP.cmd"), "invalid proxy launcher"
           print("RELEASE_ZIP_VALIDATION_OK")
@@ -253,7 +319,7 @@ jobs:
       - name: Archive exact release assets for synchronization
         uses: actions/upload-artifact@v4
         with:
-          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_UNQUALIFIED_NETWORK_CANDIDATE_ASSETS
+          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_NATIVE_FREE_VPN_CANDIDATE_ASSETS
           path: |
             ${{ steps.assets.outputs.portable_zip }}
             ${{ steps.assets.outputs.source_zip }}
