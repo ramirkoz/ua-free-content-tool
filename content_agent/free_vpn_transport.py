@@ -16,7 +16,7 @@ from threading import RLock
 from time import monotonic
 from urllib.parse import urlsplit
 
-from .free_vpn import BoundHTTPSConnection, FreeVPNError, connect_available
+from .free_vpn import BoundHTTPSConnection, NativePermissionError, connect_available
 
 METHODS = {"/api/v1/models": "GET", "/api/v1/key": "GET", "/api/v1/chat/completions": "POST"}
 HEADERS = {"authorization", "accept", "content-type", "user-agent", "http-referer", "x-title"}
@@ -124,6 +124,9 @@ class NativeVPNTransport:
                 try:
                     self._session = self._connector()
                     self._state = "VPN_READY"
+                except NativePermissionError:
+                    self._state = "VPN_PERMISSION_DECLINED"
+                    self._retry_at = float("inf")
                 except Exception:
                     self._state = "VPN_UNAVAILABLE"
                     self._retry_at = self._clock() + self._cooldown
@@ -135,7 +138,13 @@ class NativeVPNTransport:
                 self.close()
                 raise NativeRequestError("Native VPN interface unavailable", request_sent=False)
             # Do not pick a different relay based on any HTTP response.
-            return self._fetch(self._session.interface, url, **kwargs)
+            try:
+                return self._fetch(self._session.interface, url, **kwargs)
+            except NativeRequestError as exc:
+                if not exc.request_sent:
+                    self.close()
+                    self._retry_at = self._clock() + self._cooldown
+                raise
 
     def snapshot(self):
         # Do not acquire the request lock; supervisor status must not block.
@@ -145,5 +154,8 @@ class NativeVPNTransport:
         with self._lock:
             if self._session is not None:
                 self._session.close()
+                if getattr(self._session, "_owned", False):
+                    self._state = "VPN_CLEANUP_PENDING"
+                    return
                 self._session = None
             self._state = "VPN_CLOSED"
