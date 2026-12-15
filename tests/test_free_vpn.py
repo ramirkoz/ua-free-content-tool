@@ -25,6 +25,12 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual([r.country for r in relays], ['UA', 'PL', 'JP'])
         self.assertEqual(relays[0].host, 'vpn456.opengw.net')
 
+    def test_sstp_advertisement_and_port(self):
+        html = b"<div>SSTP Hostname : <b>vpn456.opengw.net:992</b></div><p>SSTP Hostname : vpn789.opengw.net</p><p>SSTP Hostname : example.org</p>"
+        meta = [vpn.Relay("vpn456.opengw.net", "8.8.8.8", "UA", 20, 30)]
+        result = vpn.parse_sstp_html(html, meta)
+        self.assertEqual([(r.host, r.port, r.country) for r in result], [("vpn456.opengw.net", 992, "UA"), ("vpn789.opengw.net", 443, "ZZ")])
+
     def test_bad_document(self):
         with self.assertRaises(vpn.FreeVPNError):
             vpn.parse_directory(b'<html>not a catalog</html>')
@@ -52,7 +58,7 @@ class NativeLifecycleTests(unittest.TestCase):
             i = c.connect(self.relay)
             self.assertEqual(i, vpn.Interface(11, '10.1.1.2'))
             self.assertIn('-SplitTunneling', self.ps_calls[0])
-            self.assertIn('-RouteMetric 9999', self.ps_calls[0])
+            self.assertIn('-RouteMetric 9999', self.ps_calls[1])
             self.assertEqual(self.commands[0][-2:], ['vpn', 'vpn'])
             c.close()
             self.assertEqual(self.commands[-1][-1], '/disconnect')
