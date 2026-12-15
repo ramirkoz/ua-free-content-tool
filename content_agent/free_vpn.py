@@ -9,6 +9,7 @@ rejected provider request or circumvent a provider's model restrictions.
 from __future__ import annotations
 
 import atexit
+import base64
 import csv
 import http.client
 import ipaddress
@@ -35,6 +36,10 @@ EUROPE = frozenset("UA PL SK CZ RO HU DE AT NL FR BE FI SE DK EE LV LT IE PT ES 
 
 
 class FreeVPNError(RuntimeError):
+    pass
+
+
+class NativePermissionError(FreeVPNError):
     pass
 
 
@@ -181,10 +186,103 @@ def _best_default_index():
     return int(result["Index"])
 
 
+def _start_guardian(name, baseline):
+    """Windows-owned cleanup worker; acknowledged before a profile is created.
+
+    It waits on the actual parent process handle, not on a polling PID. No
+    elevation, external client, credentials or network calls. The guardian
+    removes only its exact random profile if the parent is killed or the
+    ordinary default route changes unexpectedly.
+    """
+    if not re.fullmatch(r"UA_FREE_TEMP_[0-9a-f]{32}", name) or not 0 < int(baseline) < 2**31:
+        raise FreeVPNError("Invalid VPN guardian ownership")
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        f"$name='{name}'; $parent=Get-Process -Id {os.getpid()}; $baseline={int(baseline)}; "
+        "[Console]::WriteLine('READY'); [Console]::Out.Flush(); "
+        "try { while (-not $parent.WaitForExit(5000)) { "
+        "$r=Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | "
+        "Where-Object {$_.State -eq 'Alive'} | ForEach-Object { "
+        "$i=Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $_.InterfaceIndex; "
+        "[pscustomobject]@{Index=$_.InterfaceIndex;Metric=([long]$_.RouteMetric+[long]$i.InterfaceMetric)} }; "
+        "$best=$r | Sort-Object Metric,Index | Select-Object -First 1; "
+        "if (-not $best -or $best.Index -ne $baseline) { break } "
+        "} } finally { "
+        "& (Join-Path $env:SystemRoot 'System32\\rasdial.exe') $name /disconnect 2>$null | Out-Null; "
+        "if (Get-VpnConnection | Where-Object {$_.Name -eq $name}) { "
+        "Remove-VpnConnection -Name $name -Force | Out-Null } }"
+    )
+    process = subprocess.Popen([_windows_exe(r"WindowsPowerShell\v1.0\powershell.exe"),
+                                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    signal = threading.Event()
+    response = []
+    def read_ready():
+        try:
+            response.append(process.stdout.readline().strip())
+        finally:
+            signal.set()
+    threading.Thread(target=read_ready, daemon=True, name="ua-free-vpn-guardian-start").start()
+    if not signal.wait(8) or response != ["READY"] or process.poll() is not None:
+        _stop_guardian(process)
+        raise FreeVPNError("Native VPN guardian could not start")
+    return process
+
+
+def _stop_guardian(process):
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=5)
+    except Exception:
+        try:
+            process.kill()
+            process.wait(timeout=5)
+        except Exception:
+            pass
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def _route_script(index, name):
+    if not 0 < int(index) < 2**31 or not re.fullmatch(r"UA_FREE_TEMP_[0-9a-f]{32}", name):
+        raise FreeVPNError("Invalid network route ownership")
+    return (f"$i=Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex {int(index)}; "
+            f"if ($i.InterfaceAlias -ne '{name}' -or $i.ConnectionState -ne 'Connected') "
+            "{ throw 'The owned VPN interface is not connected' }; "
+            f"New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {int(index)} "
+            "-NextHop '0.0.0.0' -RouteMetric 9999 -PolicyStore ActiveStore | Out-Null")
+
+
+def _elevated_route(index, name):
+    """Ask Windows for its ordinary UAC consent only if route addition needs it.
+
+    No persistent privileges, service, driver or certificate installation. The
+    child is limited to one fixed route on the exact owned VPN interface.
+    """
+    encoded = base64.b64encode(("$ErrorActionPreference='Stop'; " + _route_script(index, name)).encode("utf-16le")).decode("ascii")
+    exe = _windows_exe(r"WindowsPowerShell\v1.0\powershell.exe").replace("'", "''")
+    script = (f"$p=Start-Process -FilePath '{exe}' -Verb RunAs -Wait -PassThru "
+              f"-ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; "
+              "if ($p.ExitCode -ne 0) { throw 'Native route operation did not complete' }")
+    try:
+        _ps(script, timeout=90)
+    except Exception:
+        raise NativePermissionError("Windows route permission not granted") from None
+
+
 class WindowsSSTP:
     """Own one uniquely named native connection. Never touches other profiles."""
-    def __init__(self, *, runner=_run, powershell=_ps, best_default=_best_default_index):
+    def __init__(self, *, runner=_run, powershell=_ps, best_default=_best_default_index,
+                 guardian_factory=_start_guardian, guardian_stop=_stop_guardian, elevated_route=_elevated_route):
         self._run, self._ps, self._best_default = runner, powershell, best_default
+        self._guardian_factory, self._guardian_stop = guardian_factory, guardian_stop
+        self._elevated_route = elevated_route
+        self._guardian = None
         self._lock = threading.RLock()
         self._name = "UA_FREE_TEMP_" + uuid.uuid4().hex
         self._owned = False
@@ -207,6 +305,10 @@ class WindowsSSTP:
             # All interpolated values are generated hexadecimal or allowlisted DNS.
             # Never change machine certificates, firewall, drivers or user profiles.
             # Do not save even the volunteer directory's public credentials.
+            try:
+                self._guardian = self._guardian_factory(name, baseline)
+            except Exception:
+                raise FreeVPNError("Native VPN guardian could not start") from None
             self._owned = True
             stage = "PROFILE_CREATE"
             try:
@@ -226,20 +328,31 @@ class WindowsSSTP:
                 # The VPN profile API rejects a split-tunnel default route on
                 # some builds. Add an active, high-metric route only on the
                 # connected VPN interface; disconnect removes that interface.
-                self._ps(f"New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {index} "
-                         "-NextHop '0.0.0.0' -RouteMetric 9999 -PolicyStore ActiveStore | Out-Null")
+                try:
+                    self._ps(_route_script(index, name))
+                except subprocess.CalledProcessError as exc:
+                    if not re.search(r"(?:WIN32\s+5\b|0x80070005|access is denied|access denied)", exc.stderr or "", re.I):
+                        raise
+                    self._elevated_route(index, name)
                 stage = "ROUTE_GUARD"
                 if self._best_default() != baseline:
                     raise FreeVPNError("VPN unexpectedly changed the default route")
                 self.interface = Interface(index, source)
                 return self.interface
             except Exception as exc:
+                if isinstance(exc, NativePermissionError):
+                    self.close()
+                    raise
                 detail = ""
                 if isinstance(exc, subprocess.CalledProcessError):
                     # Native error ID only; do not log endpoint, profile or command.
                     match = re.search(r"FullyQualifiedErrorId\s*:\s*([A-Za-z0-9_.:, -]+)", exc.stderr or "")
                     if match:
                         detail = " / " + match.group(1)[:120]
+                    else:
+                        remote_error = re.search(r"Remote Access error\s+(\d+)", exc.stdout or "", re.I)
+                        if remote_error:
+                            detail = " / RAS_" + remote_error.group(1)
                 self.close()
                 raise FreeVPNError(f"Native VPN connection failed: {stage}{detail}") from None
 
@@ -253,11 +366,14 @@ class WindowsSSTP:
             except Exception:
                 pass
             try:
-                self._ps(f"Remove-VpnConnection -Name '{self._name}' -Force -ErrorAction Stop | Out-Null")
+                self._ps(f"if (Get-VpnConnection | Where-Object {{$_.Name -eq '{self._name}'}}) "
+                         f"{{ Remove-VpnConnection -Name '{self._name}' -Force -ErrorAction Stop | Out-Null }}")
             except Exception:
                 # Preserve ownership if cleanup must be attempted again at exit.
                 return
             self._owned = False
+            self._guardian_stop(self._guardian)
+            self._guardian = None
 
     def __enter__(self):
         return self
@@ -333,6 +449,9 @@ def connect_available(*, directory=discover, factory=WindowsSSTP, probe=probe_ht
                 raise FreeVPNError("Neutral HTTPS qualification failed")
             return client
         except Exception as exc:
+            if isinstance(exc, NativePermissionError):
+                client.close()
+                raise
             failures.append(str(exc) if isinstance(exc, FreeVPNError) else type(exc).__name__)
             client.close()
             if getattr(client, "_owned", False):
