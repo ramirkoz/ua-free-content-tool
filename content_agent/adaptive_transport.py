@@ -11,6 +11,7 @@ import os
 from urllib.parse import urlsplit
 
 from .adaptive_network import AdaptiveNetworkCore, Outcome, Route
+from .tunnel_lifecycle import MANAGED_ENV
 
 APPROVAL_ENV = "UA_FREE_APPROVED_LOCAL_PROXY"
 SERVICE = "openrouter"
@@ -35,15 +36,19 @@ def eligible(url: str, redirects: int) -> bool:
 
 class AdaptiveTransport:
     def __init__(self, fetch, connectivity_error, unavailable_error,
-                 *, approved=approved_local_proxy, clock=None):
+                 *, approved=approved_local_proxy, clock=None, lifecycle=None):
         self._fetch = fetch
         self._connectivity_error = connectivity_error
         self._unavailable_error = unavailable_error
         self._approved = approved
+        self._lifecycle = lifecycle
         kwargs = {} if clock is None else {"clock": clock}
         self._core = AdaptiveNetworkCore(self._probe, lambda _: self._approved(), **kwargs)
 
     def _probe(self, service, route):
+        if route == Route.SECURE and self._lifecycle is not None:
+            if not self._lifecycle.ensure_ready().ready:
+                return Outcome.NETWORK
         try:
             response = self._fetch(
                 MODELS_URL, method="GET", headers={"Accept": "application/json"},
@@ -78,6 +83,12 @@ class AdaptiveTransport:
             return self._fetch(url, **kwargs)
         decision = self._core.decide(SERVICE)
         if decision.route == Route.SECURE and self._approved():
+            if self._lifecycle is not None and os.environ.get(MANAGED_ENV) == "1":
+                if str(kwargs.get("method", "GET")).upper() == "POST" and float(kwargs.get("timeout", 30)) > 10:
+                    raise self._unavailable_error("Managed local proxy is not qualified for long AI requests")
+                if not self._lifecycle.ensure_ready().ready:
+                    self._core.invalidate(SERVICE)
+                    raise self._unavailable_error("Authorized local transport no longer ready")
             kwargs["openrouter_local_proxy"] = True
         elif decision.direct == Outcome.NETWORK:
             # No proven route. Do not send the application request.
@@ -92,7 +103,8 @@ class AdaptiveTransport:
             raise
 
     def snapshot(self):
-        return {"approved": self._approved(), "routes": self._core.snapshot()}
+        return {"approved": self._approved(), "routes": self._core.snapshot(),
+                "lifecycle": self._lifecycle.snapshot() if self._lifecycle is not None else None}
 
     def invalidate(self):
         self._core.invalidate(SERVICE)
