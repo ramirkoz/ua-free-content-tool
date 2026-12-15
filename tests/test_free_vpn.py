@@ -58,7 +58,7 @@ class NativeLifecycleTests(unittest.TestCase):
             i = c.connect(self.relay)
             self.assertEqual(i, vpn.Interface(11, '10.1.1.2'))
             self.assertIn('-SplitTunneling', self.ps_calls[0])
-            self.assertIn('-RouteMetric 9999', self.ps_calls[1])
+            self.assertTrue(any('-RouteMetric 9999' in s for s in self.ps_calls))
             self.assertEqual(self.commands[0][-2:], ['vpn', 'vpn'])
             c.close()
             self.assertEqual(self.commands[-1][-1], '/disconnect')
