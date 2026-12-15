@@ -59,3 +59,24 @@ bf4cefa2ff0aa1c3ba11be292e2615f13494ae5a (existing CI failures must be resolved)
 - Cloudflare One official local proxy documentation specifies a 10-second request limit and MASQUE/UDP requirement. Therefore managed WARP is not yet approved for long paid completions; the adapter holds secure POSTs over 10 seconds instead of submitting potentially billable requests with uncertain completion. Legacy explicit RC69 launcher untouched. Need validated alternate long-running transport or proven product-specific capability before release.
 - Official references: https://developers.cloudflare.com/cloudflare-one/troubleshooting/warp-client/ ; https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/configure/modes/ ; https://developers.cloudflare.com/warp-client/get-started/windows/
 - No live Windows execution, no package bump, no install or active tunnel mutation. Provisioning flags are deployment-time gates, not final UX. Native CLI output/signature/port ownership, cross-user coordination, long-call acceptance, and complete health/queue integration remain open.
+
+## Phase 2C — machine policy and capability admission (draft, 15 Dec 2026)
+- Shared read-only HKLM\\SOFTWARE\\UA FREE\\AdaptiveNetwork (64-bit view) schema 1.
+  Values: Schema/Enabled/Port DWORD (1/1/40000), Transport REG_SZ WARP_LOCAL
+  or EXTERNAL_LOCAL. Missing/disabled/malformed profile fails closed; explicit
+  machine policy overrides legacy process environment. Installer/admin owns
+  machine-wide authorization; no per-app setting, no cross-product Data.
+- No implicit enrollment or installer execution. Machine profile is NOT a
+  deployed installer; signed provisioning and native acceptance remain open.
+- Cloudflare One local proxy has a documented 10s request limit. No paid
+  completion over managed OR unknown external local proxy is qualified.
+  Capability admission happens before secure startup/probe for completions;
+  direct route preserved when available. No fabricated alternate egress.
+  Long-run approved transport/endpoint and measured qualification still needed.
+- Existing RC69 manual launcher is legacy compatibility only; not evidence
+  of capability. It must not become the AUTO default.
+- Read-only sanitized adaptive route/lifecycle/profile status in both supervisors.
+  Do not block telemetry on the lifecycle lock. No live changes.
+- Phase 2B Content Tool Windows CI 49580952266 SUCCESS. Historical RC54–60
+  gates failed; Autopilot 49580924970 regression failures remain unresolved.
+  New tests/CI are not passed until observed. No version/package promotion.

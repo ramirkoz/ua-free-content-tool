@@ -371,8 +371,9 @@ def _fetch_url_raw(
 
 from .adaptive_transport import AdaptiveTransport
 from .tunnel_lifecycle import TunnelLifecycle
+from .transport_profile import machine_profile
 
-_adaptive_transport = AdaptiveTransport(lambda url, **kwargs: _fetch_url_raw(url, **kwargs), RouteConnectivityError, NetworkError, lifecycle=TunnelLifecycle())
+_adaptive_transport = AdaptiveTransport(lambda url, **kwargs: _fetch_url_raw(url, **kwargs), RouteConnectivityError, NetworkError, lifecycle=TunnelLifecycle(), profile=machine_profile)
 
 
 @wraps(_fetch_url_raw)

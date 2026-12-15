@@ -16,8 +16,7 @@ import subprocess
 import time
 from threading import Lock
 
-MANAGED_ENV = "UA_FREE_MANAGED_WARP"
-APPROVAL_ENV = "UA_FREE_APPROVED_LOCAL_PROXY"
+from .transport_profile import MANAGED_ENV, APPROVAL_ENV, machine_profile
 PORT = 40000
 _MUTEX = r"Global\UA_FREE_Adaptive_Local_Transport_v1"
 
@@ -143,8 +142,8 @@ class TunnelLifecycle:
         self._driver = driver or WindowsWarpDriver()
         self._lock = lock
         self._ready = ready
-        self._approved = approved or (lambda: os.environ.get(APPROVAL_ENV) == "1")
-        self._managed = managed or (lambda: os.environ.get(MANAGED_ENV) == "1")
+        self._approved = approved or (lambda: machine_profile().approved)
+        self._managed = managed or (lambda: machine_profile().managed)
         self._clock = clock
         self._sleep = sleep
         self._state_lock = Lock()
@@ -194,6 +193,6 @@ class TunnelLifecycle:
                 return self._record(False, "LIFECYCLE_UNAVAILABLE")
 
     def snapshot(self):
-        with self._state_lock:
-            return {"ready": self._last.ready, "reason": self._last.reason,
-                    "managed": self._managed(), "approved": self._approved()}
+        last = self._last  # immutable snapshot; no wait on CLI/network operations
+        return {"ready": last.ready, "reason": last.reason,
+                "managed": self._managed(), "approved": self._approved()}

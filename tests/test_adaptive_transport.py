@@ -93,3 +93,16 @@ def test_redirects_ineligible():
     c, calls = build([ConnectError()])
     c.fetch(URL, max_redirects=1)
     assert len(calls) == 1 and not calls[0][1]
+
+
+@pytest.mark.parametrize("kind", ["WARP_LOCAL", "EXTERNAL_LOCAL"])
+@pytest.mark.parametrize("timeout", [8, 120])
+def test_capability_gate_never_sends_paid_completion(kind, timeout):
+    p = import_module("content_agent.transport_profile")
+    c, calls = build([ConnectError()])
+    c._profile = lambda: p.parse_profile({"Schema":1,"Enabled":1,"Port":40000,
+                                          "Transport":kind})
+    with pytest.raises(Unavailable, match="not qualified"):
+        c.fetch(URL, method="POST", max_redirects=0, timeout=timeout, body=b"payload")
+    assert len(calls) == 1
+    assert calls[0][0] == a.MODELS_URL and not calls[0][1]

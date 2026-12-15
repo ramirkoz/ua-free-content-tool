@@ -17,7 +17,7 @@ from typing import Any
 
 from ...paths import data_dir, database_path, logs_dir
 from ...database import database_resource_stats
-from ...network import dns_resolver_stats, network_resource_stats
+from ...network import dns_resolver_stats, network_resource_stats, adaptive_network_status
 from ...codex_runtime import codex_process_registry_stats
 from ...source_health import source_health_map
 from ..ai.service import backend_status
@@ -483,6 +483,7 @@ def collect_status(window, database, *, version: str) -> dict[str, Any]:
             "stdio_open_count": _windows_stdio_open_count(),
             "dns_resolver": dns_resolver_stats(),
             "network_resources": network_resource_stats(),
+            "adaptive_network": adaptive_network_status(),
             "database_resources": database_resource_stats(),
             "codex_process_registry": codex_process_registry_stats(),
         },
