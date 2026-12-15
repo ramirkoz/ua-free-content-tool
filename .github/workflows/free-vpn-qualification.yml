@@ -5,6 +5,9 @@ on:
     paths:
       - content_agent/free_vpn.py
       - tests/test_free_vpn.py
+      - content_agent/free_vpn_transport.py
+      - tests/test_free_vpn_transport.py
+      - content_agent/network.py
       - .github/workflows/free-vpn-qualification.yml
   workflow_dispatch:
 permissions:
@@ -23,12 +26,12 @@ jobs:
       - name: Install existing application dependencies
         run: python -m pip install --disable-pip-version-check -r requirements.txt
       - name: Deterministic transport tests
-        run: python -m unittest discover -s tests -p test_free_vpn.py -v
+        run: python -m unittest discover -s tests -p 'test_free_vpn*.py' -v
       - name: Connect through real free VPN and verify isolated HTTPS
         shell: pwsh
         run: |
           @'
-          from content_agent import free_vpn
+          from content_agent import free_vpn, free_vpn_transport
           before = free_vpn._best_default_index()
           relays = free_vpn.discover()
           print('CATALOG_OK', len(relays), 'UA', sum(r.country == 'UA' for r in relays), flush=True)
@@ -40,7 +43,7 @@ jobs:
               print('NATIVE_SSTP_AND_BOUND_TLS_OK', flush=True)
               # One normal public provider request, not a relay-selection criterion.
               # No API key, model access, paid requests or retry after HTTP refusal.
-              status = free_vpn.probe_https(client.interface, 'https://openrouter.ai/api/v1/models')
+              status = free_vpn_transport.fetch_via_interface(client.interface, 'https://openrouter.ai/api/v1/models', max_bytes=12*1024*1024, allow_http_errors=True).status
               print('OPENROUTER_PUBLIC_STATUS', status, flush=True)
               assert status == 200, 'Public API not available on the established route'
           finally:
