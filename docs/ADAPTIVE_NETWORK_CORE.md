@@ -131,3 +131,8 @@ gateway qualification supplied; no automatic switch on explicit refusal.
 Do not deploy or promote before actual authorized gateway and CI acceptance.
 Reference: https://urllib3.readthedocs.io/en/stable/advanced-usage.html
 Security: https://github.com/urllib3/urllib3/security/advisories/GHSA-8988-9cw3-xx77
+
+## Embedded transport ownership — live RC70 correction
+- The application-side tunnel client is already embedded in content_agent/https_gateway.py, with transport_profile.py, adaptive_transport.py, network.py and network_selftest.py. The user launches Content Tool only. No separate Windows client, launcher, VPN installation or system routing changes are required by this design.
+- Live RC70 20:40:59: OpenRouter selected, three rewrite failures, 403, no generation request, profile DIRECT/NOT_PROVISIONED, selftest NOT_TESTED. Actual ResilientSupervisorRuntime overrides base run_once and had skipped the scheduling hook. Correct the live entrypoint; only selected OpenRouter schedules key-health probe, other backends clear it; existing worker cooldown/single-flight preserved. No paid requests or switch of AI provider.
+- The Go server candidate is developer-side infrastructure, not another end-user application. Running or embedding that server on the same PC cannot provide a different external network path. The source/client architecture is integrated, but no remote endpoint or enrollment service is provisioned and no authorization to use a different route after a policy refusal is established. This change does not fix the observed 403 and must not be advertised as a working VPN release. No operator-side setup requested.
