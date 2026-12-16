@@ -82,6 +82,35 @@ jobs:
           python -c "import content_agent.main"
           if ($LASTEXITCODE -ne 0) { throw "Application import failed: $LASTEXITCODE" }
 
+      - name: Verify owned VPN guardian on Windows
+        shell: pwsh
+        run: |
+          @'
+          import os, subprocess, sys, time, uuid
+          from content_agent import free_vpn
+          name = "UA_FREE_TEMP_" + uuid.uuid4().hex
+          child = f"""
+          import os
+          from content_agent import free_vpn
+          guardian=free_vpn._start_guardian({name!r},free_vpn._best_default_index())
+          free_vpn._ps("Add-VpnConnection -Name '{name}' -ServerAddress 'example.invalid' -TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 -SplitTunneling -Force | Out-Null")
+          print("PROFILE_CREATED",flush=True)
+          os._exit(0)
+          """
+          child = "\n".join(line.strip() for line in child.splitlines())
+          result=subprocess.run([sys.executable,"-c",child],capture_output=True,text=True,timeout=45)
+          assert result.returncode==0 and "PROFILE_CREATED" in result.stdout, result.stderr
+          for _ in range(15):
+              count=free_vpn._ps(f"@(Get-VpnConnection | Where-Object {{$_.Name -eq '{name}'}}).Count").strip()
+              if count=="0":
+                  print("NATIVE_GUARDIAN_PARENT_DEATH_OK")
+                  break
+              time.sleep(1)
+          else:
+              raise AssertionError("Owned profile remained after worker exit")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Native VPN guardian test failed" }
+
       - name: Refresh repository manifest
         shell: pwsh
         run: |
@@ -125,6 +154,89 @@ jobs:
         shell: cmd
         run: Build_Portable_Windows.bat
 
+      - name: Qualify exact Portable under real non-administrator account
+        shell: pwsh
+        env:
+          # Only this ephemeral CI VM uses a disposable local non-admin account.
+          CI_VPN_TEST: '1'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          New-Item -ItemType File -Path (Join-Path $root "FREE_VPN_QUALIFIED") | Out-Null
+          Copy-Item "RELEASE_NOTES_v$version.md" $root
+          $name = "uavpn" + [Guid]::NewGuid().ToString("N").Substring(0,10)
+          $secret = [Guid]::NewGuid().ToString("N") + "aA!9"
+          $secure = ConvertTo-SecureString $secret -AsPlainText -Force
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $secure)
+          $work = Join-Path $env:PUBLIC ("vpn-admission-" + [Guid]::NewGuid().ToString("N"))
+          $copy = Join-Path $work 'Portable'
+          $user = New-LocalUser -Name $name -Password $secure -AccountNeverExpires
+          try {
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $work | Out-Null
+            Copy-Item -LiteralPath $root -Destination $copy -Recurse
+            # Grant only the disposable named user access to this test copy.
+            & icacls $work /grant ("*" + $user.SID.Value + ":(OI)(CI)M") /T /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Fixture directory ACL setup failed" }
+            $script = Join-Path $work 'admission.py'
+            @'
+          import ctypes, ssl, certifi
+          from content_agent import free_vpn, network
+          from content_agent.network import fetch_url, adaptive_network_status, invalidate_adaptive_network
+          from content_agent.free_vpn_transport import release_enabled
+          assert not ctypes.windll.shell32.IsUserAnAdmin(), "Test account is administrator"
+          print("RC74_REAL_NON_ADMIN_TOKEN", flush=True)
+          before=free_vpn._best_default_index()
+          assert release_enabled(), "Native VPN not enabled in packaged runtime"
+          assert certifi.__version__ == "2026.11.20"
+          ctx = free_vpn._public_tls_context()
+          assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname and len(ctx.get_ca_certs()) > 50
+          # Exactly reproduce the RC73 certificate error on the first neutral
+          # site, then require a REAL second neutral TLS check and provider
+          # request on the same unprivileged native route. No invalid TLS accepted.
+          def force_first_site_certificate_failure(interface, url, **kwargs):
+              if url == "https://example.com/":
+                  e = ssl.SSLCertVerificationError("RC73 regression fixture")
+                  e.verify_code = 20
+                  raise e
+              return free_vpn.probe_https(interface, url, **kwargs)
+          network._native_vpn_transport._connector = lambda: free_vpn.connect_available(probe=force_first_site_certificate_failure)
+          try:
+              response=fetch_url("https://openrouter.ai/api/v1/models", headers={"Accept":"application/json"}, max_redirects=0, allow_http_errors=True, max_bytes=12*1024*1024, timeout=45)
+              snapshot=adaptive_network_status()["native_free_vpn"]
+              print("PACKAGED_NATIVE_ROUTE",snapshot["state"],"HTTP",response.status,"REASON",snapshot["reason"],"FAILURES",snapshot["admission_failures"],flush=True)
+              assert snapshot["route_mode"]=="PER_USER_PROFILE_HOST_ROUTES"
+              assert snapshot["state"]=="VPN_READY", "Direct fallback used"
+              print("NEUTRAL_CHECKS", snapshot["neutral_checks"], flush=True)
+              assert snapshot["neutral_checks"] == ["example.com:TLS_CERT_20_ISSUER_MISSING", "www.google.com:HTTP_204"]
+              assert response.status==200 and isinstance(response.json().get("data"),list) and response.json()["data"], "Public OpenRouter API not available"
+              assert free_vpn._best_default_index()==before
+          finally:
+              invalidate_adaptive_network()
+          assert free_vpn._best_default_index()==before
+          assert free_vpn._ps("@(Get-VpnConnection | Where-Object {$_.Name -like 'UA_FREE_TEMP_*'}).Count").strip()=="0"
+          print("RC74_NON_ADMIN_TLS_FALLBACK_AND_OPENROUTER_OK",flush=True)
+          '@ | Set-Content -Path $script -Encoding utf8
+            $stdout = Join-Path $work 'stdout.txt'
+            $stderr = Join-Path $work 'stderr.txt'
+            $console = Join-Path $copy '_runtime_console.exe'
+            # No runas/UAC. Create the process using the explicit low-privilege identity.
+            $process = Start-Process -FilePath $console -ArgumentList @('-I', ('"' + $script + '"')) -WorkingDirectory $copy -Credential $credential -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            if (-not $process.WaitForExit(360000)) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+              throw "Non-admin native qualification timed out"
+            }
+            Get-Content $stdout
+            Get-Content $stderr
+            if ($process.ExitCode -ne 0 -or -not (Select-String -Path $stdout -Pattern 'RC74_NON_ADMIN_TLS_FALLBACK_AND_OPENROUTER_OK' -Quiet)) {
+              throw "Standard user native route qualification failed"
+            }
+          } finally {
+            Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Validate signed launcher and portable startup
         shell: pwsh
         run: |
@@ -144,7 +256,7 @@ jobs:
 
           Push-Location $root
           try {
-            & $console -I -c "import content_agent.main; import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update_idletasks(); root.destroy(); print('SIGNED_RUNTIME_IMPORT_AND_TK_OK')"
+            & $console -I -c "import content_agent.main; import urllib3; from content_agent.https_gateway import fetch_via_gateway; assert urllib3.__version__ == '2.8.1'; import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update_idletasks(); root.destroy(); print('SIGNED_RUNTIME_IMPORT_AND_TK_OK')"
             if ($LASTEXITCODE -ne 0) { throw "Isolated signed runtime validation failed: $LASTEXITCODE" }
           } finally {
             Pop-Location
@@ -234,6 +346,9 @@ jobs:
               assert not any(name.casefold().endswith((".sqlite3", ".db", ".log", ".env", ".wal", ".shm")) for name in names), "runtime data shipped"
               assert z.read("PUBLIC_VERSION.txt").decode("utf-8").strip() == version
               assert z.read("VERSION.txt").decode("utf-8").strip() == version
+              assert "Lib/site-packages/certifi/cacert.pem" in names
+              assert "FREE_VPN_QUALIFIED" in names, "native VPN release activation marker missing"
+              assert "content_agent/free_vpn.py" in names and "content_agent/free_vpn_transport.py" in names
               assert "START_OpenRouter_WARP.cmd" in names, "OpenRouter proxy launcher missing"
               assert b"UA_FREE_OPENROUTER_WARP=1" in z.read("START_OpenRouter_WARP.cmd"), "invalid proxy launcher"
           print("RELEASE_ZIP_VALIDATION_OK")

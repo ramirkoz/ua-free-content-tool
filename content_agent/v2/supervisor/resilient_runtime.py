@@ -10,7 +10,8 @@ from .diagnostics import collect_status, detect_incidents, diagnostic_bundle, wr
 from .auto_update import AutonomousUpdateManager
 from .drive_export import SupervisorDriveExporter
 from .runtime import SupervisorRuntime
-from ..ai.settings import load_backend_settings
+from ..ai.settings import BACKEND_OPENROUTER, load_backend_settings, load_openrouter_api_key
+from ...network import schedule_network_selftest
 
 logger = logging.getLogger("content_agent.v2.supervisor.resilient")
 
@@ -557,7 +558,20 @@ class ResilientSupervisorRuntime(SupervisorRuntime):
             self._drive_failure(exc, operation="event upload")
 
 
+    def _schedule_active_network_check(self) -> None:
+        # The live resilient supervisor overrides the base run_once().
+        # Admit only the selected OpenRouter backend. No generation or route
+        # change; the existing worker handles single-flight and cooldown.
+        try:
+            if load_backend_settings().active_backend == BACKEND_OPENROUTER:
+                schedule_network_selftest(load_openrouter_api_key())
+            else:
+                schedule_network_selftest("")
+        except Exception:
+            logger.warning("Adaptive network health scheduling unavailable")
+
     def run_once(self, *, force_report: bool = False) -> dict:
+        self._schedule_active_network_check()
         status = collect_status(self.window, self.database, version=self.version)
         self._track_handles(status)
         self._annotate_drive(status)

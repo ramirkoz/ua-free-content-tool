@@ -1,0 +1,377 @@
+name: Native Windows RC74 TLS admission candidate (no publication)
+
+on:
+  push:
+    branches: [fix/rc74-tls-admission]
+    paths:
+      - '.github/workflows/network-candidate.yml'
+      - 'VERSION.txt'
+      - 'PUBLIC_VERSION.txt'
+      - 'V2_VERSION.txt'
+      - 'requirements.txt'
+      - 'content_agent/**'
+      - 'telegram_autopilot/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      DISPATCH_VERSION: ''
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Validate release metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "$env:DISPATCH_VERSION".Trim()
+          $publicVersion = (Get-Content PUBLIC_VERSION.txt -Raw).Trim()
+          if (-not $version) { $version = $publicVersion }
+          $internalVersion = (Get-Content VERSION.txt -Raw).Trim()
+          $notes = "RELEASE_NOTES_v$version.md"
+          if ($publicVersion -ne $version) {
+            throw "PUBLIC_VERSION.txt contains $publicVersion, requested release is $version"
+          }
+          if ($internalVersion -ne $version) {
+            throw "VERSION.txt contains $internalVersion, requested release is $version"
+          }
+          if (-not (Test-Path $notes)) {
+            throw "Release notes not found: $notes"
+          }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install test dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-test.txt
+          if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed: $LASTEXITCODE" }
+
+      - name: Validate source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m compileall -q .
+          if ($LASTEXITCODE -ne 0) { throw "Python compilation failed: $LASTEXITCODE" }
+          python -m pytest -q
+          if ($LASTEXITCODE -ne 0) { throw "Automated tests failed: $LASTEXITCODE" }
+          python tools/check_entrypoint_imports.py
+          if ($LASTEXITCODE -ne 0) { throw "Entrypoint validation failed: $LASTEXITCODE" }
+          python -c "import content_agent.main"
+          if ($LASTEXITCODE -ne 0) { throw "Application import failed: $LASTEXITCODE" }
+
+      - name: Verify owned VPN guardian on Windows
+        shell: pwsh
+        run: |
+          @'
+          import os, subprocess, sys, time, uuid
+          from content_agent import free_vpn
+          name = "UA_FREE_TEMP_" + uuid.uuid4().hex
+          child = f"""
+          import os
+          from content_agent import free_vpn
+          guardian=free_vpn._start_guardian({name!r},free_vpn._best_default_index())
+          free_vpn._ps("Add-VpnConnection -Name '{name}' -ServerAddress 'example.invalid' -TunnelType Sstp -EncryptionLevel Required -AuthenticationMethod MSChapv2 -SplitTunneling -Force | Out-Null")
+          print("PROFILE_CREATED",flush=True)
+          os._exit(0)
+          """
+          child = "\n".join(line.strip() for line in child.splitlines())
+          result=subprocess.run([sys.executable,"-c",child],capture_output=True,text=True,timeout=45)
+          assert result.returncode==0 and "PROFILE_CREATED" in result.stdout, result.stderr
+          for _ in range(15):
+              count=free_vpn._ps(f"@(Get-VpnConnection | Where-Object {{$_.Name -eq '{name}'}}).Count").strip()
+              if count=="0":
+                  print("NATIVE_GUARDIAN_PARENT_DEATH_OK")
+                  break
+              time.sleep(1)
+          else:
+              raise AssertionError("Owned profile remained after worker exit")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Native VPN guardian test failed" }
+
+      - name: Refresh repository manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          from pathlib import Path
+          import hashlib
+
+          root = Path.cwd()
+          lines = []
+          for path in sorted(root.rglob("*")):
+              if not path.is_file() or ".git" in path.parts:
+                  continue
+              relative = path.relative_to(root).as_posix()
+              if relative == "FILE_MANIFEST.sha256":
+                  continue
+              lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {relative}")
+
+          (root / "FILE_MANIFEST.sha256").write_text(
+              "\n".join(lines) + "\n",
+              encoding="ascii",
+              newline="\n",
+          )
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed: $LASTEXITCODE" }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add FILE_MANIFEST.sha256
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Refresh repository manifest for v$env:RELEASE_VERSION"
+            if ($LASTEXITCODE -ne 0) { throw "Manifest commit failed: $LASTEXITCODE" }
+            Write-Host "Candidate manifest committed locally only; no remote publication."
+          } else {
+            Write-Host "Manifest is already current."
+          }
+
+      - name: Build signed portable runtime
+        shell: cmd
+        run: Build_Portable_Windows.bat
+
+      - name: Qualify exact Portable under real non-administrator account
+        shell: pwsh
+        env:
+          # Only this ephemeral CI VM uses a disposable local non-admin account.
+          CI_VPN_TEST: '1'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          New-Item -ItemType File -Path (Join-Path $root "FREE_VPN_QUALIFIED") | Out-Null
+          Copy-Item "RELEASE_NOTES_v$version.md" $root
+          $name = "uavpn" + [Guid]::NewGuid().ToString("N").Substring(0,10)
+          $secret = [Guid]::NewGuid().ToString("N") + "aA!9"
+          $secure = ConvertTo-SecureString $secret -AsPlainText -Force
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $secure)
+          $work = Join-Path $env:PUBLIC ("vpn-admission-" + [Guid]::NewGuid().ToString("N"))
+          $copy = Join-Path $work 'Portable'
+          $user = New-LocalUser -Name $name -Password $secure -AccountNeverExpires
+          try {
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $work | Out-Null
+            Copy-Item -LiteralPath $root -Destination $copy -Recurse
+            # Grant only the disposable named user access to this test copy.
+            & icacls $work /grant ("*" + $user.SID.Value + ":(OI)(CI)M") /T /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Fixture directory ACL setup failed" }
+            $script = Join-Path $work 'admission.py'
+            @'
+          import ctypes, ssl, certifi
+          from content_agent import free_vpn, network
+          from content_agent.network import fetch_url, adaptive_network_status, invalidate_adaptive_network
+          from content_agent.free_vpn_transport import release_enabled
+          assert not ctypes.windll.shell32.IsUserAnAdmin(), "Test account is administrator"
+          print("RC74_REAL_NON_ADMIN_TOKEN", flush=True)
+          before=free_vpn._best_default_index()
+          assert release_enabled(), "Native VPN not enabled in packaged runtime"
+          assert certifi.__version__ == "2026.11.20"
+          ctx = free_vpn._public_tls_context()
+          assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname and len(ctx.get_ca_certs()) > 50
+          # Exactly reproduce the RC73 certificate error on the first neutral
+          # site, then require a REAL second neutral TLS check and provider
+          # request on the same unprivileged native route. No invalid TLS accepted.
+          def force_first_site_certificate_failure(interface, url, **kwargs):
+              if url == "https://example.com/":
+                  e = ssl.SSLCertVerificationError("RC73 regression fixture")
+                  e.verify_code = 20
+                  raise e
+              return free_vpn.probe_https(interface, url, **kwargs)
+          network._native_vpn_transport._connector = lambda: free_vpn.connect_available(probe=force_first_site_certificate_failure)
+          try:
+              response=fetch_url("https://openrouter.ai/api/v1/models", headers={"Accept":"application/json"}, max_redirects=0, allow_http_errors=True, max_bytes=12*1024*1024, timeout=45)
+              snapshot=adaptive_network_status()["native_free_vpn"]
+              print("PACKAGED_NATIVE_ROUTE",snapshot["state"],"HTTP",response.status,"REASON",snapshot["reason"],"FAILURES",snapshot["admission_failures"],flush=True)
+              assert snapshot["route_mode"]=="PER_USER_PROFILE_HOST_ROUTES"
+              assert snapshot["state"]=="VPN_READY", "Direct fallback used"
+              print("NEUTRAL_CHECKS", snapshot["neutral_checks"], flush=True)
+              assert snapshot["neutral_checks"] == ["example.com:TLS_CERT_20_ISSUER_MISSING", "www.google.com:HTTP_204"]
+              assert response.status==200 and isinstance(response.json().get("data"),list) and response.json()["data"], "Public OpenRouter API not available"
+              assert free_vpn._best_default_index()==before
+          finally:
+              invalidate_adaptive_network()
+          assert free_vpn._best_default_index()==before
+          assert free_vpn._ps("@(Get-VpnConnection | Where-Object {$_.Name -like 'UA_FREE_TEMP_*'}).Count").strip()=="0"
+          print("RC74_NON_ADMIN_TLS_FALLBACK_AND_OPENROUTER_OK",flush=True)
+          '@ | Set-Content -Path $script -Encoding utf8
+            $stdout = Join-Path $work 'stdout.txt'
+            $stderr = Join-Path $work 'stderr.txt'
+            $console = Join-Path $copy '_runtime_console.exe'
+            # No runas/UAC. Create the process using the explicit low-privilege identity.
+            $process = Start-Process -FilePath $console -ArgumentList @('-I', ('"' + $script + '"')) -WorkingDirectory $copy -Credential $credential -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            if (-not $process.WaitForExit(360000)) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+              throw "Non-admin native qualification timed out"
+            }
+            Get-Content $stdout
+            Get-Content $stderr
+            if ($process.ExitCode -ne 0 -or -not (Select-String -Path $stdout -Pattern 'RC74_NON_ADMIN_TLS_FALLBACK_AND_OPENROUTER_OK' -Quiet)) {
+              throw "Standard user native route qualification failed"
+            }
+          } finally {
+            Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Validate signed launcher and portable startup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          $exe = (Resolve-Path (Join-Path $root "UA_FREE_Content_Tool.exe")).Path
+          $console = (Resolve-Path (Join-Path $root "_runtime_console.exe")).Path
+
+          $signature = Get-AuthenticodeSignature $exe
+          if ($signature.Status -ne "Valid") {
+            throw "Launcher signature is not valid: $($signature.Status)"
+          }
+          if ($signature.SignerCertificate.Subject -notmatch "Python Software Foundation") {
+            throw "Unexpected launcher signer: $($signature.SignerCertificate.Subject)"
+          }
+
+          Push-Location $root
+          try {
+            & $console -I -c "import content_agent.main; import urllib3; from content_agent.https_gateway import fetch_via_gateway; assert urllib3.__version__ == '2.8.1'; import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update_idletasks(); root.destroy(); print('SIGNED_RUNTIME_IMPORT_AND_TK_OK')"
+            if ($LASTEXITCODE -ne 0) { throw "Isolated signed runtime validation failed: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+          # First-run UI intentionally waits for a human import/fresh decision.
+          # For this disposable CI Data only, explicitly choose a clean start
+          # before the exe smoke test instead of hanging on a welcome dialog.
+          & $console -I -c "from content_agent.clean_import import mark_first_run_choice; mark_first_run_choice('fresh')"
+          if ($LASTEXITCODE -ne 0) { throw "Disposable first-run choice setup failed" }
+
+          $process = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
+          $dbPath = Join-Path $root "Data\content_agent.sqlite3"
+          $deadline = (Get-Date).AddSeconds(45)
+          try {
+            do {
+              Start-Sleep -Milliseconds 500
+              $process.Refresh()
+              if ($process.HasExited) {
+                throw "Portable application exited during startup smoke test: $($process.ExitCode)"
+              }
+              if (Test-Path $dbPath) { break }
+            } while ((Get-Date) -lt $deadline)
+            if (-not (Test-Path $dbPath)) {
+              throw "Portable did not initialize its disposable CI database after first-run choice"
+            }
+          } finally {
+            $process.Refresh()
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+          }
+
+          Remove-Item $console -Force
+          Remove-Item (Join-Path $root "_runtime_console._pth") -Force
+          Remove-Item (Join-Path $root "Data\*") -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Update Defender and scan extracted runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
+          $scanner = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $scanner) { throw "Microsoft Defender command-line scanner is unavailable" }
+          & $scanner.FullName -SignatureUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Defender signature update failed: $LASTEXITCODE" }
+          & $scanner.FullName -Scan -ScanType 3 -File $root -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender detected or could not scan the extracted runtime: $LASTEXITCODE" }
+
+      - name: Prepare and validate release assets
+        id: assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION
+          $releaseRoot = "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool"
+          $portableZip = "UA_FREE_Content_Tool_v${version}_Windows_Portable.zip"
+          $sourceZip = "UA_FREE_Content_Tool_v${version}_Source.zip"
+          $checksums = "SHA256SUMS.txt"
+
+          Compress-Archive -Path "$releaseRoot\*" -DestinationPath $portableZip -CompressionLevel Optimal
+          git archive --format=zip --output=$sourceZip HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Source archive creation failed: $LASTEXITCODE" }
+
+          @'
+          import pathlib, zipfile, sys
+          archive = pathlib.Path(sys.argv[1])
+          version = sys.argv[2]
+          allowed_executables = {
+              "UA_FREE_Content_Tool.exe",
+              "Lib/site-packages/pip/_vendor/distlib/t32.exe",
+              "Lib/site-packages/pip/_vendor/distlib/t64-arm.exe",
+              "Lib/site-packages/pip/_vendor/distlib/t64.exe",
+              "Lib/site-packages/pip/_vendor/distlib/w32.exe",
+              "Lib/site-packages/pip/_vendor/distlib/w64-arm.exe",
+              "Lib/site-packages/pip/_vendor/distlib/w64.exe",
+          }
+          with zipfile.ZipFile(archive) as z:
+              names = z.namelist()
+              assert z.testzip() is None, "CRC validation failed"
+              assert len(names) == len(set(names)), "duplicate ZIP paths"
+              assert not any("\\" in name for name in names), "backslash ZIP path"
+              assert not any(name.startswith(("/", "\\")) or "../" in name.replace("\\", "/") for name in names), "unsafe ZIP path"
+              exes = {name for name in names if name.casefold().endswith(".exe")}
+              assert exes == allowed_executables, f"unexpected executables: {sorted(exes)}"
+              assert not any("_runtime_console" in name.casefold() for name in names), "diagnostic runtime shipped"
+              assert not any(name.casefold().endswith((".sqlite3", ".db", ".log", ".env", ".wal", ".shm")) for name in names), "runtime data shipped"
+              assert z.read("PUBLIC_VERSION.txt").decode("utf-8").strip() == version
+              assert z.read("VERSION.txt").decode("utf-8").strip() == version
+              assert "FREE_VPN_QUALIFIED" in names, "native VPN release activation marker missing"
+              assert "content_agent/free_vpn.py" in names and "content_agent/free_vpn_transport.py" in names
+              assert "START_OpenRouter_WARP.cmd" in names, "OpenRouter proxy launcher missing"
+              assert b"UA_FREE_OPENROUTER_WARP=1" in z.read("START_OpenRouter_WARP.cmd"), "invalid proxy launcher"
+          print("RELEASE_ZIP_VALIDATION_OK")
+          '@ | Set-Content validate_release_zip.py -Encoding utf8
+          python validate_release_zip.py $portableZip $version
+          if ($LASTEXITCODE -ne 0) { throw "Release ZIP validation failed: $LASTEXITCODE" }
+          Remove-Item validate_release_zip.py
+
+          $scanner = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          & $scanner.FullName -Scan -ScanType 3 -File (Resolve-Path $portableZip).Path -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender detected or could not scan the release ZIP: $LASTEXITCODE" }
+
+          $portableHash = (Get-FileHash $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sourceHash = (Get-FileHash $sourceZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$portableHash  $portableZip",
+            "$sourceHash  $sourceZip"
+          ) | Set-Content -Path $checksums -Encoding ascii
+
+          "portable_zip=$portableZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source_zip=$sourceZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "checksums=$checksums" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Archive exact release assets for synchronization
+        uses: actions/upload-artifact@v4
+        with:
+          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_TLS_ADMISSION_CANDIDATE_ASSETS
+          path: |
+            ${{ steps.assets.outputs.portable_zip }}
+            ${{ steps.assets.outputs.source_zip }}
+            ${{ steps.assets.outputs.checksums }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90

@@ -15,7 +15,8 @@ from .control import RemoteControlManager
 from .diagnostics import collect_status, detect_incidents, diagnostic_bundle, instance_identity, write_json
 from .drive_export import SupervisorDriveExporter
 from .updater import mark_startup_healthy
-from ..ai.settings import load_backend_settings
+from ..ai.settings import load_backend_settings, load_openrouter_api_key
+from ...network import schedule_network_selftest
 
 logger = logging.getLogger("content_agent.v2.supervisor")
 
@@ -197,6 +198,11 @@ class SupervisorRuntime:
             logger.warning("Supervisor Drive status upload failed: %s", exc)
 
     def run_once(self, *, force_report: bool = False) -> dict:
+        # Nonblocking, credential-scoped, non-billable direct API health check.
+        try:
+            schedule_network_selftest(load_openrouter_api_key())
+        except Exception:
+            pass
         status = collect_status(self.window, self.database, version=self.version)
         status["remote_control"] = self.control.status()
         incidents = detect_incidents(status)
