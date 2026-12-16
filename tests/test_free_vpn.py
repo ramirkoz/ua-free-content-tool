@@ -37,7 +37,7 @@ class DirectoryTests(unittest.TestCase):
             vpn.parse_directory(b'<html>not a catalog</html>')
 
 
-TARGETS = (("example.com", ("93.184.216.34",)), ("openrouter.ai", ("1.1.1.1", "1.0.0.1")))
+TARGETS = (("example.com", ("93.184.216.34",)), ("www.google.com", ("8.8.4.4",)), ("openrouter.ai", ("1.1.1.1", "1.0.0.1")))
 
 
 class NativeLifecycleTests(unittest.TestCase):

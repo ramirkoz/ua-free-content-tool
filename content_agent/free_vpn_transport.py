@@ -97,8 +97,10 @@ def fetch_via_interface(interface, url, *, method="GET", headers=None, body=None
             return NativeResponse(status, h, data, url)
     except NativeRequestError:
         raise
-    except Exception:
-        raise NativeRequestError("Native VPN request failed", request_sent=sent) from None
+    except Exception as exc:
+        # A sanitized low-level TLS failure matters for field diagnosis.
+        detail = str(exc)[:420] if isinstance(exc, FreeVPNError) else type(exc).__name__
+        raise NativeRequestError("Native VPN request failed: " + detail, request_sent=sent) from None
     finally:
         conn.close()
 
@@ -115,6 +117,7 @@ class NativeVPNTransport:
         self._reason = ""
         self._last_http_status = 0
         self._admission_failures = ()
+        self._neutral_checks = ()
         atexit.register(self.close)
 
     def fetch(self, url, **kwargs):
@@ -128,8 +131,10 @@ class NativeVPNTransport:
                     self._state = "VPN_CONNECTING"
                     self._reason = ""
                     self._admission_failures = ()
+                    self._neutral_checks = ()
                     self._session = self._connector()
                     self._admission_failures = getattr(self._session, "admission_failures", ())
+                    self._neutral_checks = getattr(self._session, "neutral_checks", ())
                     self._state = "VPN_READY"
                 except NativePermissionError as exc:
                     self._reason = exc.reason
@@ -155,6 +160,7 @@ class NativeVPNTransport:
                 self._last_http_status = int(response.status)
                 return response
             except NativeRequestError as exc:
+                self._reason = str(exc)[:420]
                 if not exc.request_sent:
                     self.close()
                     self._retry_at = self._clock() + self._cooldown
@@ -165,6 +171,7 @@ class NativeVPNTransport:
         return {"state": self._state, "release_enabled": bool(self._enabled()),
                 "reason": self._reason, "last_vpn_http_status": self._last_http_status,
                 "admission_failures": list(self._admission_failures),
+                "neutral_checks": list(self._neutral_checks),
                 "route_mode": "PER_USER_PROFILE_HOST_ROUTES",
                 "automatic_reconnect_suppressed": self._retry_at == float("inf")}
 

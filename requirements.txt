@@ -4,3 +4,4 @@ tzlocal>=5.2,<6
 tzdata>=2025.2
 pip==26.1.2
 urllib3==2.8.1
+certifi==2026.11.20

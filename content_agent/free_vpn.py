@@ -20,6 +20,8 @@ import os
 import re
 import socket
 import ssl
+
+import certifi
 import struct
 import subprocess
 import threading
@@ -174,7 +176,30 @@ class Interface:
 
 # Route only known public service destinations. DNS names and TLS SNI are not
 # changed; pin the exact resolved IP family set for this short-lived profile.
-TARGET_HOSTS = ("example.com", "openrouter.ai")
+NEUTRAL_PROBES = (("https://example.com/", 200),
+                  ("https://www.google.com/generate_204", 204))
+TARGET_HOSTS = ("example.com", "www.google.com", "openrouter.ai")
+
+
+def _public_tls_context():
+    # Independent, maintained public CA bundle; never trust a relay's private
+    # issuer, ignore certificate errors, or disable hostname verification.
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _tls_failure(exc):
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        code = getattr(exc, "verify_code", None)
+        label = {9: "NOT_YET_VALID", 10: "EXPIRED", 18: "SELF_SIGNED",
+                 19: "SELF_SIGNED_CHAIN", 20: "ISSUER_MISSING",
+                 21: "CHAIN_UNVERIFIED", 23: "REVOKED",
+                 62: "HOSTNAME_MISMATCH", 64: "IP_MISMATCH"}.get(code, "OTHER")
+        return f"TLS_CERT_{code if isinstance(code, int) else 'UNKNOWN'}_{label}"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS_HANDSHAKE_FAILED"
+    if isinstance(exc, FreeVPNError):
+        return str(exc)[:140]
+    return type(exc).__name__
 
 
 def _resolve_targets(resolver=socket.getaddrinfo):
@@ -185,19 +210,22 @@ def _resolve_targets(resolver=socket.getaddrinfo):
             addresses = sorted({str(ipaddress.IPv4Address(row[4][0])) for row in rows
                                 if ipaddress.IPv4Address(row[4][0]).is_global})
         except (OSError, ValueError, TypeError, IndexError):
-            raise FreeVPNError("Public destination DNS failed") from None
-        if not addresses or len(addresses) > 16:
-            raise FreeVPNError("Public destination address set unavailable")
+            addresses = []
+        if len(addresses) > 16:
+            addresses = addresses[:16]
         targets.append((host, tuple(addresses)))
+    _target_addresses(tuple(targets))
     return tuple(targets)
 
 
 def _target_addresses(targets):
     if tuple(host for host, _ in targets) != TARGET_HOSTS:
         raise FreeVPNError("Unexpected VPN route destinations")
+    if not targets[-1][1] or not any(addresses for _, addresses in targets[:-1]):
+        raise FreeVPNError("Public API or both neutral DNS destinations unavailable")
     all_addresses = set()
     for _, addresses in targets:
-        if not addresses or len(addresses) > 16:
+        if len(addresses) > 16:
             raise FreeVPNError("Invalid VPN destination count")
         for address in addresses:
             value = ipaddress.IPv4Address(address)
@@ -440,7 +468,7 @@ class WindowsSSTP:
 class BoundHTTPSConnection(http.client.HTTPSConnection):
     """Use WinSock IP_UNICAST_IF and bind the VPN IP; no direct fallback."""
     def __init__(self, host, interface: Interface, *, timeout=20):
-        super().__init__(host, 443, timeout=timeout, context=ssl.create_default_context())
+        super().__init__(host, 443, timeout=timeout, context=_public_tls_context())
         self.interface = interface
 
     def connect(self):
@@ -452,7 +480,8 @@ class BoundHTTPSConnection(http.client.HTTPSConnection):
         if not addresses:
             raise FreeVPNError("VPN destination not admitted")
         deadline = time.monotonic() + float(self.timeout)
-        for ip in addresses:
+        failures = []
+        for number, ip in enumerate(addresses, 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -461,7 +490,7 @@ class BoundHTTPSConnection(http.client.HTTPSConnection):
                 continue
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                sock.settimeout(remaining)
+                sock.settimeout(min(remaining, 6.0))
                 # WinSock IP_UNICAST_IF takes an interface index in network order.
                 sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", self.interface.index))
                 sock.bind((self.interface.source, 0))
@@ -469,13 +498,15 @@ class BoundHTTPSConnection(http.client.HTTPSConnection):
                 if sock.getsockname()[0] != self.interface.source:
                     raise FreeVPNError("VPN socket source mismatch")
                 self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                self.sock.settimeout(self.timeout)
                 return
-            except ssl.SSLError:
+            except (ssl.SSLError, OSError, FreeVPNError) as exc:
+                # A failed certificate means this endpoint is rejected. Try
+                # only other already-admitted IPs of the SAME TLS hostname,
+                # before sending any HTTP headers/credentials/body.
+                failures.append(f"ip{number}:{_tls_failure(exc)}")
                 sock.close()
-                raise
-            except (OSError, FreeVPNError):
-                sock.close()
-        raise FreeVPNError("No reachable address on the selected VPN interface")
+        raise FreeVPNError("VPN_TLS " + self.host + " " + ",".join(failures[:8]))
 
 
 def probe_https(interface: Interface, url: str, *, timeout=20):
@@ -493,8 +524,25 @@ def probe_https(interface: Interface, url: str, *, timeout=20):
         connection.close()
 
 
+def _qualify_neutral(interface, probe):
+    checks = []
+    for url, expected in NEUTRAL_PROBES:
+        host = urlsplit(url).hostname
+        if interface.targets and not dict(interface.targets).get(host):
+            checks.append(f"{host}:DNS_UNAVAILABLE")
+            continue
+        try:
+            status = probe(interface, url, timeout=8)
+            checks.append(f"{host}:HTTP_{status}")
+            if status == expected:
+                return tuple(checks)
+        except Exception as exc:
+            checks.append(f"{host}:{_tls_failure(exc)}")
+    raise FreeVPNError("NEUTRAL_TLS " + "; ".join(checks))
+
+
 def connect_available(*, directory=discover, factory=WindowsSSTP, probe=probe_https,
-                      attempts=5, connect_timeout=35):
+                      attempts=5, connect_timeout=25):
     """Discover and connect automatically; qualify ordinary TLS reachability.
 
     Only admission failures before the application sends any request may cause
@@ -508,14 +556,13 @@ def connect_available(*, directory=discover, factory=WindowsSSTP, probe=probe_ht
         client = factory()
         try:
             interface = client.connect(relay, timeout=connect_timeout)
-            if probe(interface, "https://example.com/", timeout=12) != 200:
-                raise FreeVPNError("Neutral HTTPS qualification returned non-200")
+            client.neutral_checks = _qualify_neutral(interface, probe)
             # Preserve failed attempts even when a later relay succeeds.
             client.admission_failures = tuple(failures)
             return client
         except Exception as exc:
             detail = str(exc) if isinstance(exc, FreeVPNError) else type(exc).__name__
-            failures.append(f"attempt {number}: {detail[:160]}")
+            failures.append(f"attempt {number}: {detail[:420]}")
             client.close()
             if getattr(client, "_owned", False):
                 failures.append("Previous VPN cleanup not confirmed")
