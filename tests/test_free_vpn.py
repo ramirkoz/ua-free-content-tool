@@ -37,6 +37,9 @@ class DirectoryTests(unittest.TestCase):
             vpn.parse_directory(b'<html>not a catalog</html>')
 
 
+TARGETS = (("example.com", ("93.184.216.34",)), ("openrouter.ai", ("1.1.1.1", "1.0.0.1")))
+
+
 class NativeLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.commands = []
@@ -51,13 +54,15 @@ class NativeLifecycleTests(unittest.TestCase):
         self.ps_calls.append(script)
         if 'Get-NetIPAddress' in script:
             return json.dumps({'InterfaceIndex': 11, 'IPAddress': '10.1.1.2'})
+        if 'Select-Object -ExpandProperty DestinationPrefix' in script:
+            return json.dumps([address + '/32' for _, addresses in TARGETS for address in addresses])
         return ''
 
     def test_native_connection_and_cleanup(self):
         with patch.object(vpn, 'os', SimpleNamespace(name='nt', environ={}, path=vpn.os.path)):
-            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: 1, guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None)
+            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: 1, guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None, target_resolver=lambda: TARGETS)
             i = c.connect(self.relay)
-            self.assertEqual(i, vpn.Interface(11, '10.1.1.2'))
+            self.assertEqual(i, vpn.Interface(11, '10.1.1.2', TARGETS))
             self.assertIn('-SplitTunneling', self.ps_calls[0])
             self.assertTrue(any('-RouteMetric 9999' in s for s in self.ps_calls))
             self.assertEqual(self.commands[0][-2:], ['vpn', 'vpn'])
@@ -69,30 +74,41 @@ class NativeLifecycleTests(unittest.TestCase):
     def test_changed_default_route_rolls_back(self):
         indices = iter([1, 11])
         with patch.object(vpn, 'os', SimpleNamespace(name='nt', environ={}, path=vpn.os.path)):
-            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: next(indices), guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None)
+            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: next(indices), guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None, target_resolver=lambda: TARGETS)
             with self.assertRaises(vpn.FreeVPNError):
                 c.connect(self.relay)
             self.assertFalse(c._owned)
             self.assertIsNone(c.interface)
             self.assertIn('Remove-VpnConnection', self.ps_calls[-1])
 
-    def test_access_denial_uses_one_scoped_elevation(self):
-        elevations = []
+    def test_profile_route_failure_cleans_up_without_elevation(self):
         def denied_ps(script):
-            if "New-NetRoute" in script:
+            if "Add-VpnConnectionRoute" in script:
                 raise subprocess.CalledProcessError(1, "route", stderr="WIN32 5, Access is denied")
             return self.ps(script)
         with patch.object(vpn, 'os', SimpleNamespace(name='nt', environ={}, path=vpn.os.path)):
             c = vpn.WindowsSSTP(runner=self.runner, powershell=denied_ps, best_default=lambda: 1,
                                 guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None,
-                                elevated_route=lambda i,n: elevations.append((i,n)))
-            self.assertEqual(c.connect(self.relay), vpn.Interface(11, '10.1.1.2'))
-            self.assertEqual(elevations, [(11, c._name)])
-            c.close()
+                                target_resolver=lambda: TARGETS)
+            with self.assertRaisesRegex(vpn.FreeVPNError, "PROFILE_ROUTES"):
+                c.connect(self.relay)
+            self.assertFalse(c._owned)
+            self.assertIn("Remove-VpnConnection", self.ps_calls[-1])
+            self.assertFalse(any("New-NetRoute" in s for s in self.ps_calls))
+
+    def test_missing_profile_route_readback_fails_before_tls(self):
+        with patch.object(vpn, 'os', SimpleNamespace(name='nt', environ={}, path=vpn.os.path)):
+            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: 1,
+                                guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None,
+                                target_resolver=lambda: TARGETS, route_check=lambda *a: False,
+                                sleep=lambda x: None)
+            with self.assertRaisesRegex(vpn.FreeVPNError, "PROFILE_ROUTE_READBACK"):
+                c.connect(self.relay)
+            self.assertFalse(c._owned)
 
     def test_invalid_hostname_never_executes(self):
         with patch.object(vpn, 'os', SimpleNamespace(name='nt', environ={}, path=vpn.os.path)):
-            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: 1, guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None)
+            c = vpn.WindowsSSTP(runner=self.runner, powershell=self.ps, best_default=lambda: 1, guardian_factory=lambda *a: object(), guardian_stop=lambda *a: None, target_resolver=lambda: TARGETS)
             with self.assertRaises(vpn.FreeVPNError):
                 c.connect(vpn.Relay('bad.example', '8.8.8.8', 'UA', 1, 1))
             self.assertEqual(self.commands, [])

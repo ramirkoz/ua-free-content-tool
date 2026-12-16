@@ -16,7 +16,7 @@ from threading import RLock
 from time import monotonic
 from urllib.parse import urlsplit
 
-from .free_vpn import BoundHTTPSConnection, FreeVPNError, NativePermissionError, connect_available
+from .free_vpn import BoundHTTPSConnection, FreeVPNError, NativePermissionError, RelayAdmissionError, connect_available
 
 METHODS = {"/api/v1/models": "GET", "/api/v1/key": "GET", "/api/v1/chat/completions": "POST"}
 HEADERS = {"authorization", "accept", "content-type", "user-agent", "http-referer", "x-title"}
@@ -114,6 +114,7 @@ class NativeVPNTransport:
         self._state = "NOT_RELEASE_QUALIFIED"
         self._reason = ""
         self._last_http_status = 0
+        self._admission_failures = ()
         atexit.register(self.close)
 
     def fetch(self, url, **kwargs):
@@ -126,7 +127,9 @@ class NativeVPNTransport:
                 try:
                     self._state = "VPN_CONNECTING"
                     self._reason = ""
+                    self._admission_failures = ()
                     self._session = self._connector()
+                    self._admission_failures = getattr(self._session, "admission_failures", ())
                     self._state = "VPN_READY"
                 except NativePermissionError as exc:
                     self._reason = exc.reason
@@ -136,6 +139,7 @@ class NativeVPNTransport:
                 except Exception as exc:
                     self._state = "VPN_UNAVAILABLE"
                     # Only internal, sanitized stage errors from the connector.
+                    self._admission_failures = exc.failures if isinstance(exc, RelayAdmissionError) else ()
                     self._reason = str(exc)[:220] if isinstance(exc, FreeVPNError) else type(exc).__name__
                     self._retry_at = self._clock() + self._cooldown
             if self._session is None:
@@ -160,6 +164,8 @@ class NativeVPNTransport:
         # Do not acquire the request lock; supervisor status must not block.
         return {"state": self._state, "release_enabled": bool(self._enabled()),
                 "reason": self._reason, "last_vpn_http_status": self._last_http_status,
+                "admission_failures": list(self._admission_failures),
+                "route_mode": "PER_USER_PROFILE_HOST_ROUTES",
                 "automatic_reconnect_suppressed": self._retry_at == float("inf")}
 
     def close(self):

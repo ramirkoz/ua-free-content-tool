@@ -1,8 +1,8 @@
-name: Native Windows RC72 route consent candidate (no publication)
+name: Native Windows RC73 per-user VPN candidate (no publication)
 
 on:
   push:
-    branches: [fix/rc72-native-route-consent]
+    branches: [fix/rc73-per-user-vpn-routes]
     paths:
       - '.github/workflows/network-candidate.yml'
       - 'VERSION.txt'
@@ -146,56 +146,72 @@ jobs:
         shell: cmd
         run: Build_Portable_Windows.bat
 
-      - name: Enable and qualify embedded native VPN in exact Portable
+      - name: Qualify exact Portable under real non-administrator account
         shell: pwsh
+        env:
+          # Only this ephemeral CI VM uses a disposable local non-admin account.
+          CI_VPN_TEST: '1'
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:RELEASE_VERSION
           $root = (Resolve-Path "Release\UA_FREE_Content_Tool_v$version\UA_FREE_Content_Tool").Path
-          $console = (Resolve-Path (Join-Path $root "_runtime_console.exe")).Path
           New-Item -ItemType File -Path (Join-Path $root "FREE_VPN_QUALIFIED") | Out-Null
           Copy-Item "RELEASE_NOTES_v$version.md" $root
-          Push-Location $root
+          $name = "uavpn" + [Guid]::NewGuid().ToString("N").Substring(0,10)
+          $secret = [Guid]::NewGuid().ToString("N") + "aA!9"
+          $secure = ConvertTo-SecureString $secret -AsPlainText -Force
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $secure)
+          $work = Join-Path $env:PUBLIC ("vpn-admission-" + [Guid]::NewGuid().ToString("N"))
+          $copy = Join-Path $work 'Portable'
+          $user = New-LocalUser -Name $name -Password $secure -AccountNeverExpires
           try {
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $work | Out-Null
+            Copy-Item -LiteralPath $root -Destination $copy -Recurse
+            # Grant only the disposable named user access to this test copy.
+            & icacls $work /grant ("*" + $user.SID.Value + ":(OI)(CI)M") /T /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Fixture directory ACL setup failed" }
+            $script = Join-Path $work 'admission.py'
             @'
+          import ctypes
           from content_agent import free_vpn
           from content_agent.network import fetch_url, adaptive_network_status, invalidate_adaptive_network
           from content_agent.free_vpn_transport import release_enabled
-          import subprocess
-          from content_agent import network
+          assert not ctypes.windll.shell32.IsUserAnAdmin(), "Test account is administrator"
+          print("RC73_REAL_NON_ADMIN_TOKEN", flush=True)
           before=free_vpn._best_default_index()
           assert release_enabled(), "Native VPN not enabled in packaged runtime"
-          route_attempts=[]
-          elevated_attempts=[]
-          def force_native_elevation(script, *args, **kwargs):
-              if "New-NetRoute" in script:
-                  route_attempts.append(1)
-                  raise subprocess.CalledProcessError(1, "owned route", stderr="WIN32 5 Access is denied")
-              return free_vpn._ps(script, *args, **kwargs)
-          def actual_elevation(index, name):
-              elevated_attempts.append(1)
-              return free_vpn._elevated_route(index, name)
-          def client():
-              return free_vpn.WindowsSSTP(powershell=force_native_elevation, elevated_route=actual_elevation)
-          network._native_vpn_transport._connector=lambda: free_vpn.connect_available(factory=client, attempts=3)
           try:
               response=fetch_url("https://openrouter.ai/api/v1/models", headers={"Accept":"application/json"}, max_redirects=0, allow_http_errors=True, max_bytes=12*1024*1024, timeout=45)
               snapshot=adaptive_network_status()["native_free_vpn"]
-              state=snapshot["state"]
-              print("PACKAGED_NATIVE_ROUTE",state,"HTTP",response.status,"REASON",snapshot["reason"],flush=True)
-              assert route_attempts and elevated_attempts, "Actual scoped elevation path not exercised"
-              assert state=="VPN_READY", "Direct fallback was used, not a qualified VPN"
+              print("PACKAGED_NATIVE_ROUTE",snapshot["state"],"HTTP",response.status,"REASON",snapshot["reason"],"FAILURES",snapshot["admission_failures"],flush=True)
+              assert snapshot["route_mode"]=="PER_USER_PROFILE_HOST_ROUTES"
+              assert snapshot["state"]=="VPN_READY", "Direct fallback used"
               assert response.status==200 and isinstance(response.json().get("data"),list) and response.json()["data"], "Public OpenRouter API not available"
               assert free_vpn._best_default_index()==before
           finally:
               invalidate_adaptive_network()
           assert free_vpn._best_default_index()==before
           assert free_vpn._ps("@(Get-VpnConnection | Where-Object {$_.Name -like 'UA_FREE_TEMP_*'}).Count").strip()=="0"
-          print("RC72_ACTUAL_ELEVATED_ROUTE_READBACK_AND_OPENROUTER_OK")
-          '@ | & $console -I -
-            if ($LASTEXITCODE -ne 0) { throw "Packaged native VPN qualification failed" }
+          print("RC73_NON_ADMIN_PROFILE_ROUTE_AND_OPENROUTER_OK",flush=True)
+          '@ | Set-Content -Path $script -Encoding utf8
+            $stdout = Join-Path $work 'stdout.txt'
+            $stderr = Join-Path $work 'stderr.txt'
+            $console = Join-Path $copy '_runtime_console.exe'
+            # No runas/UAC. Create the process using the explicit low-privilege identity.
+            $process = Start-Process -FilePath $console -ArgumentList @('-I', ('"' + $script + '"')) -WorkingDirectory $copy -Credential $credential -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            if (-not $process.WaitForExit(360000)) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+              throw "Non-admin native qualification timed out"
+            }
+            Get-Content $stdout
+            Get-Content $stderr
+            if ($process.ExitCode -ne 0 -or -not (Select-String -Path $stdout -Pattern 'RC73_NON_ADMIN_PROFILE_ROUTE_AND_OPENROUTER_OK' -Quiet)) {
+              throw "Standard user native route qualification failed"
+            }
           } finally {
-            Pop-Location
+            Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       - name: Validate signed launcher and portable startup
@@ -336,7 +352,7 @@ jobs:
       - name: Archive exact release assets for synchronization
         uses: actions/upload-artifact@v4
         with:
-          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_NATIVE_ROUTE_CONSENT_CANDIDATE_ASSETS
+          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_PER_USER_ROUTE_CANDIDATE_ASSETS
           path: |
             ${{ steps.assets.outputs.portable_zip }}
             ${{ steps.assets.outputs.source_zip }}
