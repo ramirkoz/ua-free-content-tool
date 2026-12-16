@@ -16,7 +16,7 @@ from threading import RLock
 from time import monotonic
 from urllib.parse import urlsplit
 
-from .free_vpn import BoundHTTPSConnection, NativePermissionError, connect_available
+from .free_vpn import BoundHTTPSConnection, FreeVPNError, NativePermissionError, connect_available
 
 METHODS = {"/api/v1/models": "GET", "/api/v1/key": "GET", "/api/v1/chat/completions": "POST"}
 HEADERS = {"authorization", "accept", "content-type", "user-agent", "http-referer", "x-title"}
@@ -112,6 +112,8 @@ class NativeVPNTransport:
         self._session = None
         self._retry_at = 0.0
         self._state = "NOT_RELEASE_QUALIFIED"
+        self._reason = ""
+        self._last_http_status = 0
         atexit.register(self.close)
 
     def fetch(self, url, **kwargs):
@@ -122,13 +124,19 @@ class NativeVPNTransport:
                 return self._fallback(url, **kwargs)
             if self._session is None and self._clock() >= self._retry_at:
                 try:
+                    self._state = "VPN_CONNECTING"
+                    self._reason = ""
                     self._session = self._connector()
                     self._state = "VPN_READY"
-                except NativePermissionError:
-                    self._state = "VPN_PERMISSION_DECLINED"
+                except NativePermissionError as exc:
+                    self._reason = exc.reason
+                    self._state = "VPN_PERMISSION_DECLINED" if exc.reason == "UAC_CANCELLED" else "VPN_ROUTE_SETUP_FAILED"
+                    # Do not loop through modal elevation prompts in the background.
                     self._retry_at = float("inf")
-                except Exception:
+                except Exception as exc:
                     self._state = "VPN_UNAVAILABLE"
+                    # Only internal, sanitized stage errors from the connector.
+                    self._reason = str(exc)[:220] if isinstance(exc, FreeVPNError) else type(exc).__name__
                     self._retry_at = self._clock() + self._cooldown
             if self._session is None:
                 # No application bytes have been sent; the ordinary direct
@@ -139,7 +147,9 @@ class NativeVPNTransport:
                 raise NativeRequestError("Native VPN interface unavailable", request_sent=False)
             # Do not pick a different relay based on any HTTP response.
             try:
-                return self._fetch(self._session.interface, url, **kwargs)
+                response = self._fetch(self._session.interface, url, **kwargs)
+                self._last_http_status = int(response.status)
+                return response
             except NativeRequestError as exc:
                 if not exc.request_sent:
                     self.close()
@@ -148,7 +158,9 @@ class NativeVPNTransport:
 
     def snapshot(self):
         # Do not acquire the request lock; supervisor status must not block.
-        return {"state": self._state, "release_enabled": bool(self._enabled())}
+        return {"state": self._state, "release_enabled": bool(self._enabled()),
+                "reason": self._reason, "last_vpn_http_status": self._last_http_status,
+                "automatic_reconnect_suppressed": self._retry_at == float("inf")}
 
     def close(self):
         with self._lock:
