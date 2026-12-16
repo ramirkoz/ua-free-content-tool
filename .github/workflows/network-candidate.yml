@@ -1,8 +1,8 @@
-name: Native Windows RC71 free VPN candidate (no publication)
+name: Native Windows RC72 route consent candidate (no publication)
 
 on:
   push:
-    branches: [feat/embedded-free-network]
+    branches: [fix/rc72-native-route-consent]
     paths:
       - '.github/workflows/network-candidate.yml'
       - 'VERSION.txt'
@@ -161,12 +161,29 @@ jobs:
           from content_agent import free_vpn
           from content_agent.network import fetch_url, adaptive_network_status, invalidate_adaptive_network
           from content_agent.free_vpn_transport import release_enabled
+          import subprocess
+          from content_agent import network
           before=free_vpn._best_default_index()
           assert release_enabled(), "Native VPN not enabled in packaged runtime"
+          route_attempts=[]
+          elevated_attempts=[]
+          def force_native_elevation(script, *args, **kwargs):
+              if "New-NetRoute" in script:
+                  route_attempts.append(1)
+                  raise subprocess.CalledProcessError(1, "owned route", stderr="WIN32 5 Access is denied")
+              return free_vpn._ps(script, *args, **kwargs)
+          def actual_elevation(index, name):
+              elevated_attempts.append(1)
+              return free_vpn._elevated_route(index, name)
+          def client():
+              return free_vpn.WindowsSSTP(powershell=force_native_elevation, elevated_route=actual_elevation)
+          network._native_vpn_transport._connector=lambda: free_vpn.connect_available(factory=client, attempts=3)
           try:
               response=fetch_url("https://openrouter.ai/api/v1/models", headers={"Accept":"application/json"}, max_redirects=0, allow_http_errors=True, max_bytes=12*1024*1024, timeout=45)
-              state=adaptive_network_status()["native_free_vpn"]["state"]
-              print("PACKAGED_NATIVE_ROUTE",state,"HTTP",response.status,flush=True)
+              snapshot=adaptive_network_status()["native_free_vpn"]
+              state=snapshot["state"]
+              print("PACKAGED_NATIVE_ROUTE",state,"HTTP",response.status,"REASON",snapshot["reason"],flush=True)
+              assert route_attempts and elevated_attempts, "Actual scoped elevation path not exercised"
               assert state=="VPN_READY", "Direct fallback was used, not a qualified VPN"
               assert response.status==200 and isinstance(response.json().get("data"),list) and response.json()["data"], "Public OpenRouter API not available"
               assert free_vpn._best_default_index()==before
@@ -174,7 +191,7 @@ jobs:
               invalidate_adaptive_network()
           assert free_vpn._best_default_index()==before
           assert free_vpn._ps("@(Get-VpnConnection | Where-Object {$_.Name -like 'UA_FREE_TEMP_*'}).Count").strip()=="0"
-          print("PACKAGED_NATIVE_VPN_OPENROUTER_PUBLIC_OK")
+          print("RC72_ACTUAL_ELEVATED_ROUTE_READBACK_AND_OPENROUTER_OK")
           '@ | & $console -I -
             if ($LASTEXITCODE -ne 0) { throw "Packaged native VPN qualification failed" }
           } finally {
@@ -319,7 +336,7 @@ jobs:
       - name: Archive exact release assets for synchronization
         uses: actions/upload-artifact@v4
         with:
-          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_NATIVE_FREE_VPN_CANDIDATE_ASSETS
+          name: UA_FREE_Content_Tool_v${{ env.RELEASE_VERSION }}_NATIVE_ROUTE_CONSENT_CANDIDATE_ASSETS
           path: |
             ${{ steps.assets.outputs.portable_zip }}
             ${{ steps.assets.outputs.source_zip }}
