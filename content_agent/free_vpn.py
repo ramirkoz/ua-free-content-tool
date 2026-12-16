@@ -11,6 +11,8 @@ from __future__ import annotations
 import atexit
 import base64
 import csv
+import ctypes
+from ctypes import wintypes
 import http.client
 import ipaddress
 import json
@@ -40,7 +42,10 @@ class FreeVPNError(RuntimeError):
 
 
 class NativePermissionError(FreeVPNError):
-    pass
+    """Elevation or owned-route admission failed; never assume cancellation."""
+    def __init__(self, message, *, reason="UAC_ROUTE_FAILED"):
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -258,21 +263,132 @@ def _route_script(index, name):
             "-NextHop '0.0.0.0' -RouteMetric 9999 -PolicyStore ActiveStore | Out-Null")
 
 
-def _elevated_route(index, name):
-    """Ask Windows for its ordinary UAC consent only if route addition needs it.
+def _owned_route_present(index, name, *, powershell=_ps):
+    # This readback is deliberately unprivileged and independent of child exit
+    # codes. The connected interface, exact name, next hop and metric must match.
+    _route_script(index, name)  # validates both values before interpolation
+    result = powershell(
+        f"$i=Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex {int(index)}; "
+        f"if ($i.InterfaceAlias -ne '{name}' -or $i.ConnectionState -ne 'Connected') "
+        "{ Write-Output 'MISSING'; return }; "
+        f"$r=@(Get-NetRoute -AddressFamily IPv4 -InterfaceIndex {int(index)} "
+        "-DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | "
+        "Where-Object {$_.NextHop -eq '0.0.0.0' -and $_.RouteMetric -eq 9999 -and $_.State -eq 'Alive'}); "
+        "if ($r.Count -gt 0) { Write-Output 'READY' } else { Write-Output 'MISSING' }")
+    return result.strip() == "READY"
 
-    No persistent privileges, service, driver or certificate installation. The
-    child is limited to one fixed route on the exact owned VPN interface.
+
+def _launch_elevated_native(exe, parameters, *, timeout_ms=90000):
+    """Standard visible UAC consent, with a hidden fixed-purpose child.
+
+    Unlike Start-Process -PassThru, this uses the actual shell process handle.
+    Even an unavailable exit code is not treated as operator cancellation.
     """
-    encoded = base64.b64encode(("$ErrorActionPreference='Stop'; " + _route_script(index, name)).encode("utf-16le")).decode("ascii")
-    exe = _windows_exe(r"WindowsPowerShell\v1.0\powershell.exe").replace("'", "''")
-    script = (f"$p=Start-Process -FilePath '{exe}' -Verb RunAs -Wait -PassThru "
-              f"-ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; "
-              "if ($p.ExitCode -ne 0) { throw 'Native route operation did not complete' }")
+    if os.name != "nt":
+        raise NativePermissionError("Native elevation requires Windows", reason="UAC_NOT_WINDOWS")
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD), ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ole = ctypes.OleDLL("ole32")
+    # ShellExecuteEx documentation recommends initialization on calling thread.
+    initialized = False
     try:
-        _ps(script, timeout=90)
+        ole.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+        initialized = True
+    except OSError:
+        # A worker already initialized for another apartment can use the shell.
+        pass
+    shell.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell.ShellExecuteExW.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x40 | 0x100  # SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+    info.lpVerb = "runas"
+    info.lpFile = exe
+    info.lpParameters = parameters
+    info.lpDirectory = os.path.dirname(exe)
+    info.nShow = 0  # SW_HIDE hides child console, not the OS consent dialog
+    try:
+        if not shell.ShellExecuteExW(ctypes.byref(info)):
+            error = ctypes.get_last_error()
+            reason = "UAC_CANCELLED" if error == 1223 else ("UAC_ACCESS_DENIED" if error == 5 else "UAC_LAUNCH_FAILED")
+            raise NativePermissionError("Windows elevation did not start", reason=reason)
+        if not info.hProcess:
+            return None
+        wait = kernel.WaitForSingleObject(info.hProcess, timeout_ms)
+        if wait == 0x102:
+            raise NativePermissionError("Windows elevated operation timed out", reason="UAC_TIMEOUT")
+        if wait != 0:
+            # The process handle may be inaccessible to a non-administrator.
+            # Owned route readback in the caller is authoritative.
+            return None
+        code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
+            return None
+        return int(code.value)
+    finally:
+        if info.hProcess:
+            kernel.CloseHandle(info.hProcess)
+        if initialized:
+            ole.CoUninitialize()
+
+
+def _elevated_route(index, name, *, launcher=_launch_elevated_native,
+                    verify=_owned_route_present):
+    """Request one legitimate UAC consent and verify the resulting exact route."""
+    command = _route_script(index, name)
+    try:
+        if verify(index, name):
+            return
     except Exception:
-        raise NativePermissionError("Windows route permission not granted") from None
+        raise NativePermissionError('Could not inspect the owned VPN route', reason='ROUTE_READBACK_FAILED') from None
+    # The only elevated action is this validated, constant route operation.
+    # Do not load arbitrary scripts from writable locations.
+    script = ("$ErrorActionPreference='Stop'; try { "
+              "$env:PSModulePath=Join-Path $PSHOME 'Modules'; "
+              "Import-Module (Join-Path $PSHOME 'Modules\\NetTCPIP\\NetTCPIP.psd1') -Force; "
+              + command + "; exit 0 } catch { "
+              "if ($_.Exception.Message -eq 'The owned VPN interface is not connected') { exit 22 }; "
+              "if ($_.FullyQualifiedErrorId -match 'WIN32\\s+5|0x80070005') { exit 23 }; "
+              "exit 21 }")
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    exe = _windows_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+    error = None
+    code = None
+    try:
+        code = launcher(exe, "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded)
+    except NativePermissionError as exc:
+        error = exc
+    except Exception:
+        error = NativePermissionError("Windows elevation failed", reason="UAC_LAUNCH_FAILED")
+    try:
+        ready = verify(index, name)
+    except Exception:
+        raise NativePermissionError("Could not verify the owned VPN route", reason="ROUTE_READBACK_FAILED") from None
+    if ready:
+        return
+    if error is not None:
+        raise error
+    reason = {21: "UAC_CHILD_ROUTE_FAILED", 22: "UAC_INTERFACE_MISMATCH", 23: "UAC_CHILD_ACCESS_DENIED"}.get(code, "UAC_CHILD_FAILED" if code not in (None, 0) else "UAC_ROUTE_NOT_PRESENT")
+    raise NativePermissionError("Elevated operation did not create the owned VPN route", reason=reason)
 
 
 class WindowsSSTP:
@@ -441,8 +557,16 @@ def connect_available(*, directory=discover, factory=WindowsSSTP, probe=probe_ht
     if not 1 <= attempts <= 5:
         raise ValueError("invalid attempt count")
     failures = []
+    # One consent per discovery cycle; do not repeatedly prompt across relays.
+    consent_requested = False
+    def elevate_once(index, name):
+        nonlocal consent_requested
+        if consent_requested:
+            raise NativePermissionError('Another relay would require another elevation', reason='UAC_REPEAT_SUPPRESSED')
+        consent_requested = True
+        return _elevated_route(index, name)
     for relay in directory()[:attempts]:
-        client = factory()
+        client = factory(elevated_route=elevate_once) if factory is WindowsSSTP else factory()
         try:
             interface = client.connect(relay, timeout=connect_timeout)
             if probe(interface, "https://example.com/", timeout=12) != 200:
