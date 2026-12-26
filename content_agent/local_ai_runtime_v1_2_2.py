@@ -25,6 +25,7 @@ OLLAMA_START_WAIT_SECONDS = 30.0
 
 _START_LOCK = threading.Lock()
 _LAST_START_ATTEMPT = 0.0
+_FAILED_STARTS = 0
 
 
 class LocalAIRuntimeError(RuntimeError):
@@ -173,6 +174,10 @@ def _hidden_popen(command: list[str], *, cwd: Path | None = None) -> subprocess.
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
     }
+    if cwd:
+        # Ollama's tray program looks for its server only on PATH, even when both are in one folder.
+        # The installer of Ollama starts it the same way.
+        kwargs["env"] = {**os.environ, "PATH": os.pathsep.join(filter(None, (str(cwd), os.environ.get("PATH"))))}
     if os.name == "nt":
         # One hidden console that the helpers of the started program share. DETACHED_PROCESS
         # must not be added: Windows then ignores CREATE_NO_WINDOW and gives no console at all,
@@ -181,22 +186,22 @@ def _hidden_popen(command: list[str], *, cwd: Path | None = None) -> subprocess.
     return subprocess.Popen(command, **kwargs)  # type: ignore[arg-type]
 
 
-def _ollama_start_command(executable: Path) -> list[str]:
-    """Start Ollama as its own command line does: its tray program, with no window.
+def _ollama_start_commands(executable: Path) -> list[list[str]]:
+    """How to start Ollama; the second way is for when the first one brought no answer.
 
-    That program also starts with Windows and keeps its own server on port 11434. With a
-    separate `ollama serve` on the port it starts a new server every second, all of them fail.
+    First its tray program, with no window, as Ollama's own command line does. That program also
+    starts with Windows and keeps its own server on port 11434. With a separate `ollama serve`
+    on the port it starts a new server every second, all of them fail.
     """
+    server = [str(executable), "serve"]
     app = executable.with_name(OLLAMA_APP_NAME)
-    if app.is_file():
-        return [str(app), "--hide", "--fast-startup"]
-    return [str(executable), "serve"]
+    return [[str(app), "--hide", "--fast-startup"], server] if app.is_file() else [server]
 
 
 def start_installed_ollama(*, wait_seconds: float = OLLAMA_START_WAIT_SECONDS) -> tuple[Path, bool]:
     """Start the already installed Ollama server without installing or pulling anything."""
 
-    global _LAST_START_ATTEMPT
+    global _LAST_START_ATTEMPT, _FAILED_STARTS
     executable = find_ollama_executable()
     if executable is None:
         raise LocalAIRuntimeError("Ollama не встановлена або ollama.exe не знайдено у PATH / LocalAppData.")
@@ -214,8 +219,9 @@ def start_installed_ollama(*, wait_seconds: float = OLLAMA_START_WAIT_SECONDS) -
         should_launch = now - _LAST_START_ATTEMPT >= OLLAMA_START_WAIT_SECONDS
         if should_launch:
             _LAST_START_ATTEMPT = now
+            commands = _ollama_start_commands(executable)
             try:
-                _hidden_popen(_ollama_start_command(executable), cwd=executable.parent)
+                _hidden_popen(commands[_FAILED_STARTS % len(commands)], cwd=executable.parent)
             except OSError as exc:
                 raise LocalAIRuntimeError(f"Не вдалося запустити встановлену Ollama: {exc}") from exc
 
@@ -224,10 +230,13 @@ def start_installed_ollama(*, wait_seconds: float = OLLAMA_START_WAIT_SECONDS) -
     while time.monotonic() < deadline:
         try:
             _list_ollama_models()
+            _FAILED_STARTS = 0
             return executable, should_launch
         except OllamaError as exc:
             last_error = str(exc)
             time.sleep(0.5)
+    if should_launch:
+        _FAILED_STARTS += 1
     raise LocalAIRuntimeError(
         "Ollama встановлена, але локальний API 127.0.0.1:11434 не запустився"
         + (f": {last_error}" if last_error else ".")
