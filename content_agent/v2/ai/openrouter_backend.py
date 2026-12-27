@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...network import NetworkError, fetch_url
+from ...network import NetworkError, fetch_url, free_vpn_refusal_wait
 from ...paths import data_dir
 from .contracts import AITask, QualityTier, UnifiedAIResult, Validator
 from .settings import AIBackendSettings, load_openrouter_api_key
@@ -443,7 +443,13 @@ def _openrouter_fetch(url: str, **kwargs):
     # Selected only by the dedicated launcher; no automatic routing on denial.
     if os.environ.get("UA_FREE_OPENROUTER_WARP") == "1":
         kwargs["openrouter_local_proxy"] = True
-    return fetch_url(url, **kwargs)
+    response = fetch_url(url, **kwargs)
+    wait = free_vpn_refusal_wait(response)
+    if wait is not None:
+        # The network refused a direct request sent while the VPN was down. This
+        # is no verdict on the key, the account or the model.
+        raise OpenRouterError(f"VPN для OpenRouter ще не підключився. Спробуйте ще раз за {wait} с.", kind="vpn_down")
+    return response
 
 
 def _security_policy_suffix(response) -> str:
@@ -538,7 +544,7 @@ def model_catalog(*, force: bool = False, timeout: float = 20.0) -> tuple[ModelI
         _metadata_event("catalog", "failed", kind=exc.kind, detail=str(exc))
         # An explicit access or quota refusal is not a connectivity failure.
         # Do not try another endpoint, model, backend or stale catalog to evade it.
-        if exc.kind not in {"network", "bad_response"}:
+        if exc.kind not in {"network", "bad_response", "vpn_down"}:
             with _CATALOG_LOCK:
                 if _CATALOG_KEY == key_scope:
                     _CATALOG, _CATALOG_AT, _CATALOG_KEY = (), 0.0, ""
@@ -1073,7 +1079,7 @@ class OpenRouterBackend:
                         _DIRECT_ERROR = exc
                         _DIRECT_UNTIL = time.monotonic() + _DIRECT_TTL
                     raise
-                if exc.kind in {"auth", "access_denied", "configuration", "budget"}:
+                if exc.kind in {"auth", "access_denied", "configuration", "budget", "vpn_down"}:
                     raise
                 continue
             except NetworkError as exc:

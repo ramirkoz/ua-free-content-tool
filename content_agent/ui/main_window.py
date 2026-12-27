@@ -49,6 +49,7 @@ from ..google_drive import (
     extract_drive_file_id,
 )
 from ..models import Article, NewsGroup, RewriteResult
+from ..network import free_vpn_connecting
 from ..news_logic import calculate_explosiveness, extract_trend_queries
 from ..ollama_client import OllamaClient, OllamaError
 from ..paths import data_dir, portable_mode
@@ -676,7 +677,8 @@ class MainWindow:
             return
         elapsed = max(0, int((datetime.now() - self.operation_started_at).total_seconds()))
         minutes, seconds = divmod(elapsed, 60)
-        self.operation_detail_var.set(self.t(f"Виконується {minutes:02d}:{seconds:02d}. Не закривайте програму."))
+        note = "VPN підключається, зачекайте." if free_vpn_connecting() else "Не закривайте програму."
+        self.operation_detail_var.set(self.t(f"Виконується {minutes:02d}:{seconds:02d}. {note}"))
         self.operation_tick_after_id = self.root.after(1000, self._operation_tick)
 
     def _start_operation(self, label: str) -> int | None:

@@ -53,3 +53,37 @@ jobs:
           print('NATIVE_FREE_TRANSPORT_ACCEPTANCE_OK', flush=True)
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Native VPN qualification failed' }
+      - name: Drop the real VPN link and verify that the next request brings it back
+        shell: pwsh
+        run: |
+          @'
+          import subprocess, time
+          from content_agent import free_vpn, free_vpn_transport
+
+          def direct(*args, **kwargs):
+              raise AssertionError('Direct route used instead of the VPN')
+
+          def ask():
+              started = time.monotonic()
+              response = transport.fetch('https://openrouter.ai/api/v1/models', max_redirects=0,
+                                         max_bytes=12*1024*1024, timeout=45, allow_http_errors=True)
+              print('OPENROUTER_PUBLIC_STATUS', response.status, 'SECONDS', round(time.monotonic() - started), flush=True)
+              assert response.status == 200 and response.json()['data']
+
+          before = free_vpn._best_default_index()
+          transport = free_vpn_transport.NativeVPNTransport(direct, enabled=lambda: True)
+          try:
+              ask()
+              first = transport._session
+              subprocess.run([free_vpn._windows_exe('rasdial.exe'), first._name, '/disconnect'], check=True, timeout=30)
+              ask()
+              assert transport._session is not first and not first._owned, 'Dropped profile still owned'
+              assert free_vpn._best_default_index() == before
+          finally:
+              transport.close()
+          assert free_vpn._best_default_index() == before
+          count = free_vpn._ps("@(Get-VpnConnection | Where-Object {$_.Name -like 'UA_FREE_TEMP_*'}).Count").strip()
+          assert count == '0', 'VPN profiles left: ' + count
+          print('DROPPED_LINK_RECONNECT_OK', flush=True)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Reconnect after a dropped link failed' }
