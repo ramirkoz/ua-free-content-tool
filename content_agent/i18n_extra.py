@@ -142,6 +142,8 @@ EXTRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^Виправте пакети: (.+)$"), r"Correct these batches: \1"),
     (re.compile(r"^Поточна операція: (.+)$"), r"Current operation: \1"),
     (re.compile(r"^Виконується (\d+):(\d+)\. Не закривайте програму\.$"), r"Running \1:\2. Do not close the application."),
+    (re.compile(r"^Виконується (\d+):(\d+)\. VPN підключається, зачекайте\.$"), r"Running \1:\2. The VPN is connecting, please wait."),
+    (re.compile(r"^VPN для OpenRouter ще не підключився\. Спробуйте ще раз за (\d+) с\.$"), r"The VPN for OpenRouter is not connected yet. Try again in \1 s."),
     (re.compile(r"^Зараз триває: (.+)$"), r"Currently running: \1"),
     (re.compile(r"^Публікацію призупинено: (\d+) майбутніх пакетів потребують разового скорочення\.$"), r"Publication paused: \1 future batches require one-time shortening."),
     (re.compile(r"^Пакет #(\d+): опубліковано (.+)\.$"), r"Batch #\1: published to \2."),

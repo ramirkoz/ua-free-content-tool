@@ -401,6 +401,15 @@ def adaptive_network_status() -> dict:
             "native_free_vpn": _native_vpn_transport.snapshot()}
 
 
+def free_vpn_connecting() -> bool:
+    return _native_vpn_transport.snapshot()["state"] == "VPN_CONNECTING"
+
+
+def free_vpn_refusal_wait(response: HttpResponse) -> int | None:
+    """Seconds to the next VPN attempt, if only the missing VPN explains this refusal."""
+    return _native_vpn_transport.direct_refusal_wait(response)
+
+
 def invalidate_adaptive_network() -> None:
     _native_vpn_transport.close()
     _adaptive_transport.invalidate()
